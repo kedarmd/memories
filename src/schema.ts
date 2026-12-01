@@ -38,3 +38,15 @@ export const checkpoints = sqliteTable('checkpoints', {
   index('checkpoints_scope_created_index').on(table.projectId, table.taskId, table.createdAt),
   foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'checkpoints_task_project_fk' }).onDelete('cascade'),
 ]);
+
+export const sessionAssociations = sqliteTable('session_associations', {
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  sessionId: text('session_id').primaryKey(),
+  sessionAgent: text('session_agent').notNull(),
+  workspace: text('workspace').notNull(),
+  taskId: text('task_id').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => [
+  foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'session_associations_task_project_fk' }).onDelete('cascade'),
+  index('session_associations_scope_task_index').on(table.projectId, table.taskId),
+]);

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, MemoriesStore, type CreateTask, type LoadTask, type RegisterProject, type SaveCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint } from './storage.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -28,8 +28,10 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
   z.object({ op: z.literal('register-project'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-create'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('task-briefing'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -237,8 +239,10 @@ async function runCore(root: string): Promise<void> {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
             case 'register-project': return store.registerProject(request.input as RegisterProject);
             case 'task-create': return store.createTask(request.input as CreateTask);
+            case 'session-associate': return store.associateSession(request.input as AssociateSession);
             case 'checkpoint-save': return store.saveCheckpoint(request.input as SaveCheckpoint);
             case 'task-load': return store.loadTask(request.input as LoadTask);
+            case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),

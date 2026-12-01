@@ -13,8 +13,10 @@ Usage:
 Commands:
   register-project   Register or reuse a project
   task-create        Create or reuse a task by project and objective
+  session-associate  Explicitly associate or switch a session to one task
   checkpoint-save    Save an attributed checkpoint (returns status: saved after commit)
   task-load          Load a bounded packet for an explicit project and task
+  task-briefing      Load a compact source-attributed task briefing
 
 Structured JSON is read from --input FILE or stdin and is limited to 128,000 bytes. Each command accepts one JSON object.
 Set MEMORIES_DATA_DIR (or XDG_DATA_HOME) to choose an isolated data root.
@@ -55,7 +57,7 @@ async function run(): Promise<void> {
       stdout.write(help);
       return;
     }
-    if (!['register-project', 'task-create', 'checkpoint-save', 'task-load'].includes(args.command)) {
+    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'task-load', 'task-briefing'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     const input = await readStructuredInput(args.inputFile, stdin);

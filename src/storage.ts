@@ -47,11 +47,18 @@ export const saveCheckpointInput = z.object({
   sources: z.array(sourceSchema).max(MAX_SOURCES),
 }).strict();
 export const loadTaskInput = z.object({ projectId: idSchema, taskId: idSchema }).strict();
+export const loadTaskBriefingInput = loadTaskInput.extend({ sessionId: idSchema }).strict();
+export const associateSessionInput = z.object({
+  projectId: idSchema, taskId: idSchema, sessionId: idSchema,
+  sessionAgent: safeText(100), workspace: safeText(2_000),
+}).strict();
 
 export type RegisterProject = z.infer<typeof registerProjectInput>;
 export type CreateTask = z.infer<typeof createTaskInput>;
 export type SaveCheckpoint = z.infer<typeof saveCheckpointInput>;
 export type LoadTask = z.infer<typeof loadTaskInput>;
+export type LoadTaskBriefing = z.infer<typeof loadTaskBriefingInput>;
+export type AssociateSession = z.infer<typeof associateSessionInput>;
 
 export type ProjectRecord = RegisterProject & { createdAt: string };
 export type TaskRecord = CreateTask & { createdAt: string };
@@ -67,6 +74,11 @@ export type TaskPacket = {
   task: TaskRecord;
   checkpoints: CheckpointRecord[];
   limitations: string[];
+};
+export type TaskBriefing = TaskPacket & {
+  session: { sessionId: string; sessionAgent: string; workspace: string };
+  omittedCheckpointCount: number;
+  truncated: boolean;
 };
 
 type SqlRow = Record<string, string | number | bigint | null | Uint8Array>;
@@ -192,6 +204,26 @@ export class MemoriesStore {
     return this.#checkpointFromRow(row);
   }
 
+  associateSession(raw: unknown): { projectId: string; taskId: string; sessionId: string; sessionAgent: string; workspace: string; updatedAt: string; switchedFromTaskId?: string; switchedFromProjectId?: string } {
+    const input = associateSessionInput.parse(raw);
+    const task = this.#db.prepare('SELECT id FROM tasks WHERE id = ? AND project_id = ?').get(input.taskId, input.projectId);
+    if (!task) throw new Error(`Unknown task ${input.taskId} in project ${input.projectId}`);
+    const prior = this.#db.prepare('SELECT project_id, task_id FROM session_associations WHERE session_id = ?')
+      .get(input.sessionId) as SqlRow | undefined;
+    const updatedAt = timestamp();
+    this.#db.prepare(`INSERT INTO session_associations (project_id, session_id, session_agent, workspace, task_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET
+      project_id = excluded.project_id, session_agent = excluded.session_agent, workspace = excluded.workspace,
+      task_id = excluded.task_id, updated_at = excluded.updated_at`)
+      .run(input.projectId, input.sessionId, input.sessionAgent, input.workspace, input.taskId, updatedAt);
+    const switched = prior && (prior.task_id !== input.taskId || prior.project_id !== input.projectId);
+    return {
+      ...input,
+      updatedAt,
+      ...(switched ? { switchedFromTaskId: String(prior.task_id), ...(prior.project_id !== input.projectId ? { switchedFromProjectId: String(prior.project_id) } : {}) } : {}),
+    };
+  }
+
   loadTask(raw: unknown): TaskPacket | null {
     const input = loadTaskInput.parse(raw);
     const taskRow = this.#db.prepare('SELECT * FROM tasks WHERE id = ? AND project_id = ?').get(input.taskId, input.projectId) as SqlRow | undefined;
@@ -205,6 +237,42 @@ export class MemoriesStore {
       limitations: [
         'Source references are recorded caller metadata and have not been independently verified.',
         'Saved checkpoints preserve the caller-reported coverage; partial or unknown coverage may omit work.',
+      ],
+    };
+  }
+
+  loadTaskBriefing(raw: unknown): TaskBriefing | null {
+    const input = loadTaskBriefingInput.parse(raw);
+    const association = this.#db.prepare(`SELECT session_agent, workspace, task_id FROM session_associations
+      WHERE session_id = ? AND project_id = ?`).get(input.sessionId, input.projectId) as SqlRow | undefined;
+    if (!association || association.task_id !== input.taskId) throw new Error(`Session ${input.sessionId} is not associated with task ${input.taskId} in project ${input.projectId}`);
+    const taskRow = this.#db.prepare('SELECT * FROM tasks WHERE id = ? AND project_id = ?').get(input.taskId, input.projectId) as SqlRow | undefined;
+    if (!taskRow) return null;
+    const rows = this.#db.prepare(`SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? ORDER BY created_at DESC, id LIMIT 20`)
+      .all(input.projectId, input.taskId) as SqlRow[];
+    const total = Number((this.#db.prepare('SELECT count(*) AS count FROM checkpoints WHERE project_id = ? AND task_id = ?')
+      .get(input.projectId, input.taskId) as SqlRow).count);
+    const checkpoints: CheckpointRecord[] = [];
+    let used = 0;
+    let truncated = false;
+    for (const row of rows) {
+      const record = this.#checkpointFromRow(row);
+      const size = Buffer.byteLength(JSON.stringify(record));
+      if (used + size > 32_000) { truncated = true; continue; }
+      checkpoints.push(record);
+      used += size;
+    }
+    return {
+      projectId: input.projectId,
+      task: this.#taskFromRow(taskRow),
+      session: { sessionId: input.sessionId, sessionAgent: String(association.session_agent), workspace: String(association.workspace) },
+      checkpoints,
+      omittedCheckpointCount: Math.max(0, total - checkpoints.length),
+      truncated: truncated || total > rows.length,
+      limitations: [
+        'Source references are recorded caller metadata and have not been independently verified.',
+        'Saved checkpoints preserve the caller-reported coverage; partial or unknown coverage may omit work.',
+        'Project knowledge is not present unless explicitly stored; task history is not treated as project documentation.',
         'No extraction, semantic search, or automatic task association is performed.',
       ],
     };

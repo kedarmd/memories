@@ -127,8 +127,11 @@ type McpClientReport = {
   oversizedRejected: boolean;
   unknownRejected: boolean;
   wrongScope: unknown;
+  unassociatedBriefingRejected: boolean;
   packet: { checkpoints: Array<{ summary: string }> };
+  briefing: { checkpoints: Array<{ summary: string; sources: Array<{ reference: string; verification: string }> }>; session: { sessionId: string; sessionAgent: string }; omittedCheckpointCount: number; truncated: boolean; limitations: string[] };
   saved: SavedCheckpoint;
+  association: { projectId: string; taskId: string; sessionId: string; sessionAgent: string; workspace: string };
   retried: SavedCheckpoint;
   sharedSaved: SavedCheckpoint;
   sharedPacket: { checkpoints: Array<{ id: string }> };
@@ -199,7 +202,7 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.deepEqual(a.serverInfo, { name: 'memories', version: '0.2.0' });
     assert.ok(a.serverCapabilities?.tools);
     assert.ok(a.serverCapabilities?.resources);
-    assert.deepEqual(a.names, ['checkpoint_save', 'register_project', 'task_create', 'task_load']);
+    assert.deepEqual(a.names, ['checkpoint_save', 'register_project', 'session_associate', 'task_briefing', 'task_create', 'task_load']);
     assert.equal(a.identity.coreId, b.identity.coreId);
     assert.equal(a.identity.pid, b.identity.pid);
     assert.equal(a.identity.pid, cliBody.coreIdentity.pid);
@@ -211,7 +214,15 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.equal(a.unknownRejected, true);
     assert.equal(a.wrongScope, null);
     assert.equal(b.wrongScope, null);
+    assert.equal(a.unassociatedBriefingRejected, true);
+    assert.equal(b.unassociatedBriefingRejected, true);
     assert.equal(a.packet.checkpoints[0]?.summary, 'summary-one');
+    assert.equal(a.briefing.checkpoints[0]?.summary, 'summary-one');
+    assert.equal(a.briefing.truncated, false);
+    assert.equal(a.briefing.session.sessionId, 'session-one');
+    assert.equal(a.briefing.session.sessionAgent, 'codex');
+    assert.deepEqual(a.briefing.checkpoints[0]?.sources.map(({ reference, verification }) => [reference, verification]), [['synthetic.ts', 'unverified']]);
+    assert.match(a.briefing.limitations.join(' '), /not been independently verified/);
     assert.equal(b.packet.checkpoints[0]?.summary, 'summary-two');
     assert.equal(a.retried.summary, 'summary-one');
     assert.equal(b.retried.summary, 'summary-two');
@@ -222,6 +233,7 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.equal(a.sharedPacket.checkpoints[0]?.id, b.sharedPacket.checkpoints[0]?.id);
     assert.equal(a.saved.status, 'saved');
     assert.equal(a.saved.verification, 'unverified');
+    assert.deepEqual([a.association.sessionAgent, a.association.taskId, a.association.workspace], ['codex', 'task-one', '/synthetic/one']);
 
     await coreKeeper.client.close();
     keeper = undefined;
