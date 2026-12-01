@@ -2,9 +2,10 @@
 import { stdin, stdout, stderr } from 'node:process';
 import { Effect } from 'effect';
 import { readStructuredInput } from './cli-input.ts';
-import { MemoriesStore, defaultDataRoot } from './storage.ts';
+import { defaultDataRoot } from './storage.ts';
+import { SharedCoreClient, runCoreMode } from './shared-core.ts';
 
-const help = `Memories Stage 1 CLI — migration-backed, explicitly scoped local persistence
+const help = `Memories CLI — explicitly scoped operations through a shared local core
 
 Usage:
   memories <command> [--input <file|->] [--data-dir <directory>]
@@ -47,8 +48,8 @@ function parseArgs(args: string[]): ParsedArgs {
 }
 
 async function run(): Promise<void> {
-  let store: MemoriesStore | undefined;
   try {
+    if (await runCoreMode(process.argv.slice(2))) return;
     const args = parseArgs(process.argv.slice(2));
     if (args.command === 'help' || args.command === '--help') {
       stdout.write(help);
@@ -58,30 +59,26 @@ async function run(): Promise<void> {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     const input = await readStructuredInput(args.inputFile, stdin);
-    store = new MemoriesStore(args.dataDir ?? defaultDataRoot());
-    const result = Effect.runSync(Effect.try({
-      try: () => {
-        switch (args.command) {
-          case 'register-project': return store!.registerProject(input);
-          case 'task-create': return store!.createTask(input);
-          case 'checkpoint-save': return store!.saveCheckpoint(input);
-          case 'task-load': return store!.loadTask(input);
-          default: throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
-        }
-      },
-      catch: (error) => error instanceof Error ? error : new Error(String(error)),
-    }));
-    stdout.write(`${JSON.stringify({ ok: true, command: args.command, result }, null, 2)}\n`);
+    const client = new SharedCoreClient(args.dataDir ?? defaultDataRoot());
+    await client.connect();
+    let result: unknown;
+    const coreIdentity = client.identity;
+    try {
+      result = await Effect.runPromise(Effect.tryPromise({
+        try: () => client.call(args.command as 'register-project' | 'task-create' | 'checkpoint-save' | 'task-load', input),
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
+      }));
+    } finally { client.close(); }
+    stdout.write(`${JSON.stringify({ ok: true, command: args.command, coreIdentity, result }, null, 2)}\n`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const code = message.includes('Unknown project') || message.includes('Unknown task') ? 'scope_error' :
+    const remoteCode = error instanceof Error && 'code' in error ? String(error.code) : undefined;
+    const code = remoteCode ?? (message.includes('Unknown project') || message.includes('Unknown task') ? 'scope_error' :
       message.includes('already exists') || message.includes('already in use') ? 'conflict' :
       message.startsWith('[') || message.includes('validation') || message.includes('Invalid input') ||
-        message.startsWith('Structured input') || message.startsWith('Input must') ? 'invalid_input' : 'error';
+        message.startsWith('Structured input') || message.startsWith('Input must') ? 'invalid_input' : 'error');
     stderr.write(`${JSON.stringify({ ok: false, error: { code, message } })}\n`);
     process.exitCode = 1;
-  } finally {
-    store?.close();
   }
 }
 

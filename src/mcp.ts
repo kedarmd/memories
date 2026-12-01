@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+import { stdin, stderr } from 'node:process';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { SharedCoreClient, runCoreMode } from './shared-core.ts';
+import { createTaskInput, defaultDataRoot, loadTaskInput, registerProjectInput, saveCheckpointInput } from './storage.ts';
+
+const dataDirIndex = process.argv.indexOf('--data-dir');
+const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDataRoot() : defaultDataRoot();
+
+const core = new SharedCoreClient(dataRoot);
+const server = new McpServer({ name: 'memories', version: '0.2.0' }, { maxToolInputElements: 2_000 });
+
+function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'checkpoint-save' | 'task-load'): void {
+  server.registerTool(name, { description, inputSchema: schema }, async (input, extra) => {
+    try {
+      const result = await core.call(operation, schema.parse(input), extra.signal);
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, operation, result }) }], structuredContent: { ok: true, operation, result: result as object } };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = error instanceof Error && 'code' in error ? String(error.code) : 'application_error';
+      const body = { ok: false, error: { code, message } };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body };
+    }
+  });
+}
+
+addTool('register_project', 'Register or reuse a project in the shared Memories database.', registerProjectInput, 'register-project');
+addTool('task_create', 'Create or reuse a task under an explicit project scope.', createTaskInput, 'task-create');
+addTool('checkpoint_save', 'Persist an attributed checkpoint; saved means durably committed only.', saveCheckpointInput, 'checkpoint-save');
+addTool('task_load', 'Load up to 20 checkpoints for an explicit project and task.', loadTaskInput, 'task-load');
+server.resource('runtime-identity', 'memories://runtime/identity', async (uri) => ({
+  contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(core.identity) }],
+}));
+
+async function run(): Promise<void> {
+  if (await runCoreMode(process.argv.slice(2))) return;
+  await core.connect();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  stdin.on('close', () => { core.close(); });
+  process.once('SIGTERM', () => { core.close(); void server.close(); });
+  process.once('SIGINT', () => { core.close(); void server.close(); });
+}
+
+try { await run(); }
+catch (error) { stderr.write(`Memories MCP adapter: ${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; }
