@@ -9,7 +9,8 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test-concurrency=1 --test tests/*.test.ts",
+    "test:mcp": "node --experimental-strip-types --test --test-reporter=spec tests/mcp-integration.test.ts",
     "memories": "node --experimental-strip-types src/cli.ts",
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",
@@ -17,6 +18,7 @@
     "build": "tsc --project tsconfig.build.json"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "effect": "^3.0.0",

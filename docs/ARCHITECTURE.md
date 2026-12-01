@@ -16,6 +16,8 @@ Browser UI ─ local HTTP/API ──────┘         └── durable jo
 
 V1 chooses **one user-level application data root, one logical knowledge database, one coordinated on-demand core, and at most one AI-intensive headless job per installation**. Multiple lightweight MCP adapters/processes are acceptable. F5 verified one core per configured data root only; it did not verify this user-wide, multi-project topology. Before expanding runtime scope, prove two independent real MCP clients and a CLI client share this core and database while project/task isolation holds. Coordination metadata may be stored separately; it is not a second knowledge database. Connectivity, session discovery, lifecycle capture, and skill installation must not leak harness-specific assumptions into the core.
 
+Stage 2's Linux-only shared-core and real-MCP evidence, including the pinned SDK release, operation contract, lifecycle, limits, security model, and known gaps, is recorded in [STAGE2_RUNTIME.md](STAGE2_RUNTIME.md). It demonstrates the protocol/storage foundation but does not claim Stage 3's cross-agent task-association workflow or broader platform support.
+
 ## 2. Technology choices
 
 - Node.js LTS and strict TypeScript.

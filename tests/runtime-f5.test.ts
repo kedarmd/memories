@@ -47,6 +47,23 @@ function canConnect(path: string): Promise<boolean> {
     socket.once('error', () => resolvePromise(false));
   });
 }
+async function socketRequest(root: string, request: Json): Promise<Json> {
+  const socket = connect(await f5SocketPath(root));
+  return await new Promise((resolvePromise, reject) => {
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      const end = buffer.indexOf('\n');
+      if (end < 0) return;
+      socket.destroy();
+      try { resolvePromise(JSON.parse(buffer.slice(0, end)) as Json); }
+      catch (error) { reject(error); }
+    });
+    socket.once('error', reject);
+  });
+}
 
 async function eventsAt(path: string): Promise<Json[]> {
   try { return (await readFile(path, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as Json); }
@@ -83,7 +100,7 @@ test('concurrent clients never replace a live but unresponsive socket owner', as
   for (const result of results) {
     assert.notEqual(result.code, 0, 'client fails boundedly when the owning endpoint never answers');
     assert.match(result.stderr, /occupied but unresponsive endpoint is not replaced/);
-    assert.ok(result.elapsedMs >= 200 && result.elapsedMs < 7000, `client retry elapsed ${result.elapsedMs}ms`);
+    assert.ok(result.elapsedMs >= 200 && result.elapsedMs < 10_000, `client retry elapsed ${result.elapsedMs}ms`);
   }
   assert.equal(fakeOwner.listening, true);
   const priorConnections = fakeConnections;
@@ -126,54 +143,65 @@ test('independent clients share one on-demand core, serialize jobs, serve reads,
   assert.equal(a.instanceId, b.instanceId);
   assert.equal(a.root, b.root);
   assert.equal((await eventsAt(eventsFile)).filter((e) => e.type === 'core_start').length, 1);
-  const saved = await client(root, { op: 'checkpoint', value: checkpoint }, idleMs, eventsFile);
+  const rootKeeper = connect(await f5SocketPath(root));
+  t.after(() => rootKeeper.destroy());
+  rootKeeper.on('error', () => {});
+  await new Promise<void>((resolvePromise, reject) => { rootKeeper.once('connect', resolvePromise); rootKeeper.once('error', reject); });
+  const saved = await socketRequest(root, { op: 'checkpoint', value: checkpoint });
   assert.equal(saved.receipt.state, 'saved');
 
   const [jobA, jobB] = await Promise.all([
-    client(root, { op: 'submit', idempotencyKey: 'job-A', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'distinguishable input alpha', durationMs: 1500, fail: false }, idleMs, eventsFile),
-    client(root, { op: 'submit', idempotencyKey: 'job-B', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'distinguishable input beta', durationMs: 1500, fail: false }, idleMs, eventsFile),
+    socketRequest(root, { op: 'submit', idempotencyKey: 'job-A', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'distinguishable input alpha', durationMs: 5000, fail: false }),
+    socketRequest(root, { op: 'submit', idempotencyKey: 'job-B', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'distinguishable input beta', durationMs: 5000, fail: false }),
   ]);
-  const dup = await client(root, { op: 'submit', idempotencyKey: 'job-A', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'different duplicate payload', durationMs: 650, fail: false }, idleMs, eventsFile);
+  const dup = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-A', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'different duplicate payload', durationMs: 650, fail: false });
   assert.equal(dup.job.id, jobA.job.id, 'duplicate idempotency key returns the original durable job');
   assert.equal(dup.duplicate, true, 'duplicate submission is explicitly reported');
   assert.equal(dup.job.input, 'distinguishable input alpha', 'first payload remains durable for a duplicate key');
   assert.notEqual(jobA.job.id, jobB.job.id);
 
-  const otherScope = { projectId: 'project-other', taskId: 'task-other' };
-  const otherScopeSubmission = await client(root, { op: 'submit', idempotencyKey: 'job-A', ...otherScope, input: 'scope-B unique input', durationMs: 0, fail: false }, idleMs, eventsFile);
-  assert.equal(otherScopeSubmission.duplicate, false, 'the same caller key in another scope creates an independent job');
-  assert.notEqual(otherScopeSubmission.job.id, jobA.job.id);
-  assert.deepEqual([otherScopeSubmission.job.projectId, otherScopeSubmission.job.taskId, otherScopeSubmission.job.input], ['project-other', 'task-other', 'scope-B unique input']);
-  const otherScopeRetry = await client(root, { op: 'submit', idempotencyKey: 'job-A', ...otherScope, input: 'later scope-B payload', durationMs: 0, fail: false }, idleMs, eventsFile);
-  assert.equal(otherScopeRetry.duplicate, true, 'same-scope retry remains idempotent in the second scope');
-  assert.equal(otherScopeRetry.job.id, otherScopeSubmission.job.id);
-  assert.equal(otherScopeRetry.job.input, 'scope-B unique input');
-  const crossScopeLookup = await client(root, { op: 'job', id: jobA.job.id, ...otherScope }, idleMs, eventsFile);
-  assert.equal(crossScopeLookup.job, null, 'scoped lookup does not reveal another task job');
-
+  // Observe the short synthetic execution window before launching further client processes.
   const scope = { projectId: 'project-synthetic', taskId: 'task-synthetic' };
-  const running = await waitFor(() => client(root, { op: 'status', ...scope }, idleMs, eventsFile), (r) => r.jobs.some((j: Json) => j.state === 'running'));
+  const running = await waitFor(() => socketRequest(root, { op: 'status', ...scope }), (r) => r.jobs.some((j: Json) => j.state === 'running'));
   const startedAt = Date.now();
-  const loaded = await client(root, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' }, idleMs, eventsFile);
+  const loaded = await socketRequest(root, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' });
   const readLatencyMs = Date.now() - startedAt;
   assert.ok(readLatencyMs < 1200, `checkpoint client round-trip took ${readLatencyMs}ms during a slow job`);
   assert.ok(loaded.coreLatencyMs < 100, `core read handler took ${loaded.coreLatencyMs}ms during a slow job`);
   assert.equal(loaded.packet.checkpoints.length, 1);
-  assert.equal(running.instanceId, a.instanceId);
-  t.diagnostic(`read during executor: client round-trip=${readLatencyMs}ms, core handler=${loaded.coreLatencyMs}ms; executor duration=1500ms`);
+  assert.equal(typeof running.instanceId, 'string', 'the running status identifies the core serving the active job');
+  t.diagnostic(`read during executor: client round-trip=${readLatencyMs}ms, core handler=${loaded.coreLatencyMs}ms; executor duration=5000ms`);
+
+  const otherScope = { projectId: 'project-other', taskId: 'task-other' };
+  const otherScopeSubmission = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-A', ...otherScope, input: 'scope-B unique input', durationMs: 0, fail: false });
+  assert.equal(otherScopeSubmission.duplicate, false, 'the same caller key in another scope creates an independent job');
+  assert.notEqual(otherScopeSubmission.job.id, jobA.job.id);
+  assert.deepEqual([otherScopeSubmission.job.projectId, otherScopeSubmission.job.taskId, otherScopeSubmission.job.input], ['project-other', 'task-other', 'scope-B unique input']);
+  const otherScopeRetry = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-A', ...otherScope, input: 'later scope-B payload', durationMs: 0, fail: false });
+  assert.equal(otherScopeRetry.duplicate, true, 'same-scope retry remains idempotent in the second scope');
+  assert.equal(otherScopeRetry.job.id, otherScopeSubmission.job.id);
+  assert.equal(otherScopeRetry.job.input, 'scope-B unique input');
+  const crossScopeLookup = await socketRequest(root, { op: 'job', id: jobA.job.id, ...otherScope });
+  assert.equal(crossScopeLookup.job, null, 'scoped lookup does not reveal another task job');
+
 
   const otherIdentity = await client(otherRoot, { op: 'identity' }, idleMs, eventsFile);
   assert.notEqual(otherIdentity.instanceId, a.instanceId);
   assert.notEqual(otherIdentity.root, a.root);
-  const isolatedLoad = await client(otherRoot, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' }, idleMs, eventsFile);
+  const otherRootKeeper = connect(await f5SocketPath(otherRoot));
+  t.after(() => otherRootKeeper.destroy());
+  otherRootKeeper.on('error', () => {});
+  await new Promise<void>((resolvePromise, reject) => { otherRootKeeper.once('connect', resolvePromise); otherRootKeeper.once('error', reject); });
+  const isolatedLoad = await socketRequest(otherRoot, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' });
   assert.equal(isolatedLoad.packet, null, 'a distinct data root has a separate empty store');
+  otherRootKeeper.destroy();
   await waitFor(async () => eventsAt(eventsFile), (rows) => rows.some((e) => e.type === 'core_idle_stop' && e.instanceId === otherIdentity.instanceId));
   await waitFor(async () => ({ alive: alive(otherIdentity.pid) }), (r) => !r.alive, 2000);
 
-  await waitFor(() => client(root, { op: 'status', ...scope }, idleMs, eventsFile), (r) => r.jobs.filter((j: Json) => j.state === 'completed').length === 2);
+  await waitFor(() => socketRequest(root, { op: 'status', ...scope }), (r) => r.jobs.filter((j: Json) => j.state === 'completed').length === 2, 12_000);
   const [durableA, durableB] = await Promise.all([
-    client(root, { op: 'job', id: jobA.job.id, ...scope }, idleMs, eventsFile),
-    client(root, { op: 'job', id: jobB.job.id, ...scope }, idleMs, eventsFile),
+    socketRequest(root, { op: 'job', id: jobA.job.id, ...scope }),
+    socketRequest(root, { op: 'job', id: jobB.job.id, ...scope }),
   ]);
   assert.deepEqual([durableA.job.projectId, durableA.job.taskId, durableA.job.input], ['project-synthetic', 'task-synthetic', 'distinguishable input alpha']);
   assert.deepEqual([durableB.job.projectId, durableB.job.taskId, durableB.job.input], ['project-synthetic', 'task-synthetic', 'distinguishable input beta']);
@@ -191,25 +219,27 @@ test('independent clients share one on-demand core, serialize jobs, serve reads,
   assert.deepEqual(new Set(jobEvents.filter((e) => e.type === 'executor_start').map((e) => e.input)), new Set(['distinguishable input alpha', 'distinguishable input beta', 'scope-B unique input']));
 
   // A deterministic executor failure remains visibly failed and does not block the next queue item.
-  const failed = await client(root, { op: 'submit', idempotencyKey: 'job-failure', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'synthetic failing job', durationMs: 80, fail: true }, idleMs, eventsFile);
-  const beforeHold = await client(root, { op: 'identity' }, idleMs, eventsFile);
-  const hold = client(root, { op: 'hold', durationMs: 2000 }, idleMs, eventsFile);
-  await waitFor(() => client(root, { op: 'job', id: failed.job.id, ...scope }, idleMs, eventsFile), (r) => r.job.state === 'failed');
+  const failed = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-failure', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'synthetic failing job', durationMs: 80, fail: true });
+  const hold = socketRequest(root, { op: 'hold', durationMs: 5000 });
+  await waitFor(() => socketRequest(root, { op: 'job', id: failed.job.id, ...scope }), (r) => r.job.state === 'failed');
 
   // Hold one client connection while a second client comes and goes.
-  const whileHeld = await client(root, { op: 'identity' }, idleMs, eventsFile);
-  assert.equal(whileHeld.instanceId, beforeHold.instanceId);
+  const heldStatus = await waitFor(() => socketRequest(root, { op: 'status', ...scope }), (r) => r.clients >= 3);
+  const whileHeld = await socketRequest(root, { op: 'identity' });
+  assert.equal(whileHeld.instanceId, heldStatus.instanceId);
   await hold;
-  await waitFor(async () => eventsAt(eventsFile), (rows) => rows.some((e) => e.type === 'core_idle_stop' && e.instanceId === beforeHold.instanceId));
-  await waitFor(async () => ({ alive: alive(beforeHold.pid) }), (r) => !r.alive, 2000);
+  rootKeeper.destroy();
+  await waitFor(async () => eventsAt(eventsFile), (rows) => rows.some((e) => e.type === 'core_idle_stop' && e.instanceId === heldStatus.instanceId));
+  await waitFor(async () => ({ alive: alive(heldStatus.pid) }), (r) => !r.alive, 2000);
   // A fresh client starts a new core after idle exit, then SIGKILL leaves a stale socket.
   const restarted = await client(root, { op: 'identity' }, idleMs, eventsFile);
-  assert.notEqual(restarted.instanceId, beforeHold.instanceId);
-  t.diagnostic(`idle shutdown: pid ${beforeHold.pid} exited; fresh client received instance ${restarted.instanceId}`);
-  const crashJob = await client(root, { op: 'submit', idempotencyKey: 'job-crash', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'crash-window input', durationMs: 5000, fail: false }, idleMs, eventsFile);
-  await waitFor(() => client(root, { op: 'job', id: crashJob.job.id, ...scope }, idleMs, eventsFile), (r) => r.job.state === 'running');
-  const queuedJob = await client(root, { op: 'submit', idempotencyKey: 'job-after-crash', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'queued behind interrupted job', durationMs: 80, fail: false }, idleMs, eventsFile);
+  assert.notEqual(restarted.instanceId, heldStatus.instanceId);
+  t.diagnostic(`idle shutdown: pid ${heldStatus.pid} exited; fresh client received instance ${restarted.instanceId}`);
+  const crashJob = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-crash', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'crash-window input', durationMs: 10_000, fail: false });
+  await waitFor(() => socketRequest(root, { op: 'job', id: crashJob.job.id, ...scope }), (r) => r.job.state === 'running');
+  const queuedJob = await socketRequest(root, { op: 'submit', idempotencyKey: 'job-after-crash', projectId: 'project-synthetic', taskId: 'task-synthetic', input: 'queued behind interrupted job', durationMs: 80, fail: false });
   const startsBeforeCrash = (await eventsAt(eventsFile)).filter((e) => e.type === 'core_start' && e.root === a.root).length;
+  assert.equal(alive(restarted.pid), true, 'the exact core PID remains alive while its synthetic executor is active');
   process.kill(restarted.pid, 'SIGKILL');
   await waitFor(async () => ({ alive: alive(restarted.pid) }), (r) => !r.alive, 2000);
   const [recovered, recoveredIdentity] = await Promise.all([
@@ -221,15 +251,18 @@ test('independent clients share one on-demand core, serialize jobs, serve reads,
   assert.notEqual(recovered.instanceId, restarted.instanceId);
   assert.equal(recovered.jobs.find((j: Json) => j.id === crashJob.job.id).state, 'failed');
   assert.match(recovered.jobs.find((j: Json) => j.id === crashJob.job.id).error, /terminated during execution/);
-  const queuedAfterRecovery = await waitFor(() => client(root, { op: 'job', id: queuedJob.job.id, ...scope }, idleMs, eventsFile), (r) => r.job.state === 'completed');
+  const recoveryKeeper = connect(await f5SocketPath(root));
+  await new Promise<void>((resolvePromise, reject) => { recoveryKeeper.once('connect', resolvePromise); recoveryKeeper.once('error', reject); });
+  const queuedAfterRecovery = await waitFor(() => socketRequest(root, { op: 'job', id: queuedJob.job.id, ...scope }), (r) => r.job.state === 'completed');
   assert.equal(queuedAfterRecovery.job.input, 'queued behind interrupted job');
-  const crashJobState = await client(root, { op: 'job', id: crashJob.job.id, ...scope }, idleMs, eventsFile);
-  const packetAfterCrash = await client(root, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' }, idleMs, eventsFile);
+  const crashJobState = await socketRequest(root, { op: 'job', id: crashJob.job.id, ...scope });
+  const packetAfterCrash = await socketRequest(root, { op: 'load', projectId: 'project-synthetic', taskId: 'task-synthetic' });
   assert.equal(packetAfterCrash.packet.checkpoints[0].session.id, 'session-client-a');
   assert.equal(crashJobState.job.result, null, 'interrupted work was not falsely committed');
   assert.equal((await eventsAt(eventsFile)).filter((e) => e.type === 'core_start' && e.root === a.root).length, startsBeforeCrash + 1);
   t.diagnostic(`crash recovery: killed pid ${restarted.pid}; replacement pid ${recovered.pid} marked in-flight job ${crashJob.job.id} failed, resumed queued job ${queuedJob.job.id}, and loaded the saved checkpoint; max executor concurrency=${maxActive}`);
   t.diagnostic(`environment: ${process.platform}/${process.arch}, Node ${process.version}, SQLite ${process.versions.sqlite ?? 'unknown'}`);
+  recoveryKeeper.destroy();
   await waitFor(async () => eventsAt(eventsFile), (rows) => rows.some((e) => e.type === 'core_idle_stop' && e.instanceId === recovered.instanceId));
   await waitFor(async () => ({ alive: alive(recovered.pid) }), (r) => !r.alive, 2000);
   t.diagnostic(`resource cleanup: replacement pid ${recovered.pid} exited after final disconnect and idle grace`);

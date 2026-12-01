@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,32 +79,39 @@ export function defaultDataRoot(env: NodeJS.ProcessEnv = process.env): string {
   return resolve(xdg ? join(xdg, 'memories') : join(home, '.local', 'share', 'memories'));
 }
 
+export class DataRootError extends Error {
+  readonly code = 'configuration_error';
+}
+
+export function ensurePrivateDataRoot(dataRoot: string): string {
+  const root = resolve(dataRoot);
+  mkdirSync(dirname(root), { recursive: true });
+  let created = false;
+  try { mkdirSync(root, { mode: 0o700 }); created = true; }
+  catch (error) {
+    if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') throw error;
+  }
+  if (process.platform !== 'win32') {
+    if (created) chmodSync(root, 0o700);
+    const info = statSync(root);
+    if (!info.isDirectory()) throw new DataRootError(`Data root must be a directory: ${root}`);
+    const currentUid = process.getuid?.();
+    if (currentUid !== undefined && info.uid !== currentUid) throw new DataRootError(`Data root must be owned by the current user: ${root}`);
+    const mode = info.mode & 0o777;
+    if ((mode & 0o077) !== 0 || (mode & 0o700) !== 0o700) {
+      throw new DataRootError(`Data root must be private (mode 0700 or stricter): ${root} currently has mode ${mode.toString(8).padStart(3, '0')}`);
+    }
+  }
+  return realpathSync(root);
+}
+
 export class MemoriesStore {
   readonly dataRoot: string;
   readonly databasePath: string;
   readonly #db: Database.Database;
 
   constructor(dataRoot = defaultDataRoot()) {
-    this.dataRoot = resolve(dataRoot);
-    mkdirSync(dirname(this.dataRoot), { recursive: true });
-    let created = false;
-    try {
-      mkdirSync(this.dataRoot, { mode: 0o700 });
-      created = true;
-    } catch (error) {
-      if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') throw error;
-    }
-    if (process.platform !== 'win32') {
-      if (created) chmodSync(this.dataRoot, 0o700);
-      const info = statSync(this.dataRoot);
-      if (!info.isDirectory()) throw new Error(`Data root must be a directory: ${this.dataRoot}`);
-      const currentUid = process.getuid?.();
-      if (currentUid !== undefined && info.uid !== currentUid) throw new Error(`Data root must be owned by the current user: ${this.dataRoot}`);
-      const mode = info.mode & 0o777;
-      if ((mode & 0o077) !== 0 || (mode & 0o700) !== 0o700) {
-        throw new Error(`Data root must be private (mode 0700 or stricter): ${this.dataRoot} currently has mode ${mode.toString(8).padStart(3, '0')}`);
-      }
-    }
+    this.dataRoot = ensurePrivateDataRoot(dataRoot);
     this.databasePath = join(this.dataRoot, 'memories.sqlite');
     this.#db = new Database(this.databasePath);
     try {

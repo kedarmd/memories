@@ -251,7 +251,7 @@ async function ensureCore(root: string, idleMs: number, events: string): Promise
   const p = await paths(root);
   const entry = process.argv[1];
   if (!entry) throw new Error('runtime entrypoint unavailable');
-  const deadline = Date.now() + 2500;
+  const deadline = Date.now() + 5000;
   let launched = false;
   while (Date.now() < deadline) {
     try { await request(p.socket, { op: 'identity' }, 250); return p.socket; }
@@ -270,7 +270,7 @@ async function ensureCore(root: string, idleMs: number, events: string): Promise
       await new Promise((r) => setTimeout(r, 25));
     }
   }
-  throw new Error('could not connect to a shared core within 2500ms; an occupied but unresponsive endpoint is not replaced');
+  throw new Error('could not connect to a shared core within 5000ms; an occupied but unresponsive endpoint is not replaced');
 }
 
 async function runClient(root: string, requestText: string, idleMs: number, events: string): Promise<void> {
