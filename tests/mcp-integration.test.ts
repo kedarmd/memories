@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createConnection, createServer, type Socket } from 'node:net';
-import { lstatSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync, symlinkSync, unlinkSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +13,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { parseCoreIdentity, SharedCoreClient } from '../src/shared-core.ts';
 import { MemoriesStore } from '../src/storage.ts';
+import { MAX_MCP_FRAME_BYTES } from '../src/runtime-limits.ts';
+import { PassThrough } from 'node:stream';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
 const node = process.execPath;
 const clientScript = fileURLToPath(new URL('./mcp-client-process.ts', import.meta.url));
@@ -24,6 +27,69 @@ test('core identity rejects incompatible IPC protocols and canonical roots', () 
   assert.equal(parseCoreIdentity(identity, '/synthetic/data-root').protocolVersion, 1);
   assert.throws(() => parseCoreIdentity({ ...identity, protocolVersion: 2 }, '/synthetic/data-root'));
   assert.throws(() => parseCoreIdentity(identity, '/synthetic/other-root'));
+});
+
+test('unsafe data roots fail before core or client creates application files', async (t) => {
+  if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
+  const parent = await mkdtemp(join(tmpdir(), 'memories-unsafe-parent-'));
+  const root = join(parent, 'unsafe-root');
+  mkdirSync(root, { mode: 0o700 });
+  chmodSync(root, 0o777);
+  const originalEntries = readdirSync(root).sort();
+  const originalMode = lstatSync(root).mode & 0o777;
+  const client = new SharedCoreClient(root);
+  t.after(async () => { client.close(); chmodSync(root, 0o700); await rm(parent, { recursive: true, force: true }); });
+
+  await assert.rejects(client.connect(), (error: Error & { code?: string }) => error.code === 'configuration_error' && /Data root must be private/.test(error.message));
+  assert.equal(lstatSync(root).mode & 0o777, originalMode);
+  assert.deepEqual(readdirSync(root).sort(), originalEntries);
+  assert.equal(existsSync(join(root, '.memories-core-owner.sqlite')), false);
+  assert.equal(existsSync(join(root, 'memories.sqlite')), false);
+  const socket = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
+  assert.equal(existsSync(socket), false);
+
+  const child = spawn(node, ['--experimental-strip-types', cliScript, 'core', root], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const outcome = await new Promise<ProcessResult>((resolvePromise, reject) => {
+    let stdout = ''; let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolvePromise({ code: code ?? -1, stdout, stderr }));
+  });
+  assert.notEqual(outcome.code, 0);
+  assert.match(outcome.stderr, /Data root must be private/);
+  assert.match(outcome.stderr, /configuration_error/);
+  assert.equal(lstatSync(root).mode & 0o777, originalMode);
+  assert.deepEqual(readdirSync(root).sort(), originalEntries);
+});
+
+test('real MCP clients with different temp environments and a root symlink share one deterministic endpoint', async (t) => {
+  if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
+  const parent = await mkdtemp(join(tmpdir(), 'memories-endpoint-'));
+  const root = join(parent, 'data');
+  const alias = join(parent, 'alias');
+  const tempA = join(parent, 'temp-a');
+  const tempB = join(parent, 'temp-b');
+  mkdirSync(root, { mode: 0o700 }); mkdirSync(tempA, { mode: 0o700 }); mkdirSync(tempB, { mode: 0o700 });
+  symlinkSync(root, alias, 'dir');
+  const socketPath = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
+  assert.ok(Buffer.byteLength(socketPath) < 108, 'fixed endpoint layout remains within the Linux Unix-domain socket path limit');
+  const a = startMcpClient(root, { TMPDIR: tempA, TMP: tempA, TEMP: tempA });
+  const b = startMcpClient(alias, { TMPDIR: tempB, TMP: tempB, TEMP: tempB });
+  try {
+    await a.client.connect(a.transport);
+    await b.client.connect(b.transport);
+    const identities = await Promise.all([a.client.readResource({ uri: 'memories://runtime/identity' }), b.client.readResource({ uri: 'memories://runtime/identity' })]);
+    const values = identities.map((resource) => JSON.parse(resource.contents[0] && 'text' in resource.contents[0] ? resource.contents[0].text : '{}') as { coreId: string; pid: number; dataRoot: string });
+    assert.equal(values[0]?.coreId, values[1]?.coreId);
+    assert.equal(values[0]?.pid, values[1]?.pid);
+    assert.equal(values[0]?.dataRoot, realpathSync(root));
+    assert.equal(values[1]?.dataRoot, realpathSync(root));
+  } finally {
+    await Promise.all([a.client.close(), b.client.close()]);
+    await delay(1_050);
+    await rm(parent, { recursive: true, force: true });
+  }
 });
 
 type ProcessResult = { code: number; stdout: string; stderr: string };
@@ -68,6 +134,7 @@ function startMcpClient(root: string, extraEnv: NodeJS.ProcessEnv = {}): { clien
 test('independent official MCP clients and CLI share a cold-start core and Stage 1 data', async (t) => {
   if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
   const root = await mkdtemp(join(tmpdir(), 'memories-stage2-'));
+  let keeper: Client | undefined;
   try {
     const legacy = new MemoriesStore(root);
     legacy.registerProject({ id: 'stage1-project', name: 'Stage 1 synthetic project' });
@@ -80,13 +147,19 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     });
     legacy.close();
 
+    // Start one real adapter as the cold caller and hold it open while independent
+    // process clients and the CLI exercise the same running core under test load.
+    const coreKeeper = startMcpClient(root);
+    keeper = coreKeeper.client;
+    await coreKeeper.client.connect(coreKeeper.transport);
+
     const one = spawn(node, ['--experimental-strip-types', clientScript, root, 'project-one', 'task-one', 'one'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const two = spawn(node, ['--experimental-strip-types', clientScript, root, 'project-two', 'task-two', 'two'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const capture = (child: ChildProcess) => new Promise<ProcessResult>((resolve, reject) => {
       let stdout = ''; let stderr = '';
       child.stdout?.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
       child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('MCP client process timed out')); }, 20_000);
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`MCP client process timed out; stdout=${stdout}; stderr=${stderr}`)); }, 20_000);
       child.once('error', reject);
       child.once('close', (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout, stderr }); });
     });
@@ -126,6 +199,8 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.equal(a.saved.status, 'saved');
     assert.equal(a.saved.verification, 'unverified');
 
+    await coreKeeper.client.close();
+    keeper = undefined;
     await delay(1_500); // MCP and CLI transports have disconnected; the shared core exits on its idle timer.
     let originalCoreAlive = true;
     try { process.kill(a.identity.pid, 0); } catch { originalCoreAlive = false; }
@@ -146,7 +221,11 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     const durableAfterCoreRestart = restartStore.loadTask({ projectId: 'project-two', taskId: 'task-two' });
     assert.equal(durableAfterCoreRestart?.checkpoints[0]?.summary, 'summary-two');
     restartStore.close();
-  } finally { await delay(1_050); await rm(root, { recursive: true, force: true }); }
+  } finally {
+    if (keeper) { try { await keeper.close(); } catch { /* already disconnected */ } }
+    await delay(1_050);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('MCP cancellation is truthful before and after a durable checkpoint commit', async (t) => {
@@ -205,36 +284,43 @@ test('MCP cancellation is truthful before and after a durable checkpoint commit'
   }
 });
 
-test('SIGKILL leaves durable Stage 1 data and simultaneous MCP reconnects elect one replacement core', async (t) => {
+test('SIGKILL preserves an MCP checkpoint and simultaneous reconnects elect one replacement core', async (t) => {
   if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
   const root = await mkdtemp(join(tmpdir(), 'memories-restart-'));
   const store = new MemoriesStore(root);
   store.registerProject({ id: 'restart-project', name: 'Restart fixture' });
   store.createTask({ id: 'restart-task', projectId: 'restart-project', objective: 'Survive abrupt core death' });
-  const saved = store.saveCheckpoint({
-    projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'restart-key', summary: 'acknowledged before SIGKILL',
-    details: 'durable checkpoint data', sessionAgent: 'fixture', sessionId: 'restart-session', workspace: '/synthetic',
-    coverage: { status: 'complete', notes: '' }, sources: [],
-  });
   store.close();
   const openedClients: Client[] = [];
   try {
-    const first = startMcpClient(root);
+    const committedFile = join(root, 'commit-marker.json');
+    const first = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '5000', MEMORIES_TEST_COMMITTED_FILE: committedFile });
     openedClients.push(first.client);
     await first.client.connect(first.transport);
     const firstResource = await first.client.readResource({ uri: 'memories://runtime/identity' });
     const firstContent = firstResource.contents[0];
     const firstIdentity = JSON.parse(firstContent && 'text' in firstContent ? firstContent.text : '{}') as { coreId: string; pid: number };
-    const endpoint = join(tmpdir(), `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
+    const endpoint = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
     assert.equal(lstatSync(endpoint).mode & 0o777, 0o600);
     assert.equal(lstatSync(join(root, '.memories-core-owner.sqlite')).mode & 0o777, 0o600);
+
+    const pendingSave = first.client.callTool({ name: 'checkpoint_save', arguments: {
+      projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'restart-key', summary: 'committed through MCP before SIGKILL',
+      details: 'durable checkpoint data', sessionAgent: 'fixture', sessionId: 'restart-session', workspace: '/synthetic',
+      coverage: { status: 'complete', notes: 'saved by real MCP call' },
+      sources: [{ reference: 'src/recovery-fixture.ts', kind: 'file', note: 'caller-provided attribution' }],
+    } });
+    const markerDeadline = Date.now() + 5_000;
+    while (!existsSync(committedFile) && Date.now() < markerDeadline) await delay(10);
+    assert.equal(existsSync(committedFile), true, 'test core reached the post-commit, pre-response crash window');
+    const committed = JSON.parse(await readFile(committedFile, 'utf8')) as { id: string; status: string; verification: string; sources: Array<{ reference: string; verification: string }> };
+    assert.equal(committed.status, 'saved');
+    assert.equal(committed.verification, 'unverified');
+    assert.deepEqual(committed.sources.map((source) => [source.reference, source.verification]), [['src/recovery-fixture.ts', 'unverified']]);
     process.kill(firstIdentity.pid, 'SIGKILL');
-    let abruptFailureObserved = false;
-    try {
-      const response = await first.client.callTool({ name: 'task_load', arguments: { projectId: 'restart-project', taskId: 'restart-task' } });
-      abruptFailureObserved = Boolean(response.isError);
-    } catch { abruptFailureObserved = true; }
-    assert.equal(abruptFailureObserved, true);
+    const pendingOutcome = await pendingSave;
+    assert.equal(pendingOutcome.isError, true, 'the MCP caller receives an error, not a false saved receipt after the owning core dies');
+    try { process.kill(firstIdentity.pid, 0); assert.fail('SIGKILLed core is still alive'); } catch (error) { if (error instanceof Error && error.message === 'SIGKILLed core is still alive') throw error; }
     await first.client.close();
 
     const replacementA = startMcpClient(root);
@@ -256,12 +342,21 @@ test('SIGKILL leaves durable Stage 1 data and simultaneous MCP reconnects elect 
     ]);
     const loadedAContent = loadedA.structuredContent as Record<string, unknown> | undefined;
     const loadedBContent = loadedB.structuredContent as Record<string, unknown> | undefined;
-    assert.equal((loadedAContent?.result as { checkpoints: Array<{ id: string }> }).checkpoints[0]?.id, saved.id);
-    assert.equal((loadedBContent?.result as { checkpoints: Array<{ id: string }> }).checkpoints[0]?.id, saved.id);
+    assert.equal((loadedAContent?.result as { checkpoints: Array<{ id: string; summary: string; sources: Array<{ reference: string; verification: string }> }> }).checkpoints[0]?.id, committed.id);
+    assert.equal((loadedBContent?.result as { checkpoints: Array<{ id: string }> }).checkpoints[0]?.id, committed.id);
+    const retry = await replacementA.client.callTool({ name: 'checkpoint_save', arguments: {
+      projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'restart-key', summary: 'changed retry payload', details: 'must retain original commit',
+      sessionAgent: 'different retry agent', workspace: '/different', coverage: { status: 'partial' }, sources: [],
+    } });
+    const retried = (retry.structuredContent as { result: { id: string; summary: string; sessionId: string; sources: Array<{ reference: string; verification: string }> } }).result;
+    assert.equal(retried.id, committed.id);
+    assert.equal(retried.summary, 'committed through MCP before SIGKILL');
+    assert.equal(retried.sessionId, 'restart-session');
+    assert.equal(retried.sources[0]?.reference, 'src/recovery-fixture.ts');
     await replacementA.client.close();
     const survivingClientLoad = await replacementB.client.callTool({ name: 'task_load', arguments: { projectId: 'restart-project', taskId: 'restart-task' } });
     const survivingPacket = survivingClientLoad.structuredContent as StructuredTaskLoad;
-    assert.equal(survivingPacket.result.checkpoints[0]?.id, saved.id);
+    assert.equal(survivingPacket.result.checkpoints[0]?.id, committed.id);
   } finally {
     await Promise.all(openedClients.map(async (client) => { try { await client.close(); } catch { /* already disconnected */ } }));
     await delay(1_050);
@@ -273,7 +368,7 @@ test('a slow accepting endpoint is preserved and startup retries remain bounded'
   if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
   const root = await mkdtemp(join(tmpdir(), 'memories-unresponsive-'));
   const canonicalRoot = realpathSync(root);
-  const endpointDir = join(tmpdir(), `memories-${process.getuid?.() ?? 'user'}`);
+  const endpointDir = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`);
   try { mkdirSync(endpointDir, { mode: 0o700 }); } catch { /* It is the runtime's private, shared per-user endpoint directory. */ }
   const endpointMode = lstatSync(endpointDir).mode & 0o777;
   assert.equal((endpointMode & 0o077) === 0, true);
@@ -323,7 +418,7 @@ test('shared IPC request and response frame limits close oversized peers safely'
 
   const responseRoot = await mkdtemp(join(tmpdir(), 'memories-large-response-'));
   const canonical = realpathSync(responseRoot);
-  const endpointDir = join(tmpdir(), `memories-${process.getuid?.() ?? 'user'}`);
+  const endpointDir = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`);
   try { mkdirSync(endpointDir, { mode: 0o700 }); } catch { /* Existing app endpoint directory is verified below. */ }
   const endpointMode = lstatSync(endpointDir).mode & 0o777;
   assert.equal((endpointMode & 0o077) === 0, true);
@@ -361,5 +456,126 @@ test('shared IPC request and response frame limits close oversized peers safely'
     await new Promise<void>((resolvePromise) => fakeOwner.close(() => resolvePromise()));
     try { unlinkSync(endpoint); } catch { /* Already removed when listener closed. */ }
     await rm(responseRoot, { recursive: true, force: true });
+  }
+});
+
+test('MCP stdio rejects an oversized wire frame at the configured transport limit', async (t) => {
+  if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new StdioServerTransport(input, output, { maxBufferSize: MAX_MCP_FRAME_BYTES });
+  let receivedError: Error | undefined;
+  transport.onerror = (error) => { receivedError = error; };
+  await transport.start();
+  input.write(Buffer.from(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"padding":"${'x'.repeat(MAX_MCP_FRAME_BYTES + 1)}"}}\n`));
+  assert.match(receivedError?.message ?? '', new RegExp(`ReadBuffer exceeded maximum size of ${MAX_MCP_FRAME_BYTES} bytes`));
+  await transport.close();
+});
+
+test('shared-core client bounds pending requests and rejects oversized outbound frames before send', async (t) => {
+  if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
+  const root = await mkdtemp(join(tmpdir(), 'memories-client-bound-'));
+  const canonical = realpathSync(root);
+  const endpointDir = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`);
+  try { mkdirSync(endpointDir, { mode: 0o700 }); } catch { /* Existing private endpoint directory. */ }
+  const endpoint = join(endpointDir, `${createHash('sha256').update(canonical).digest('hex').slice(0, 32)}.sock`);
+  const owner = createServer((socket) => {
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      const lines = buffer.split('\n'); buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line) continue;
+        const request = JSON.parse(line) as { id: string; request: { op: string } };
+        if (request.request.op === 'identity') socket.write(`${JSON.stringify({ id: request.id, ok: true, result: { protocolVersion: 1, coreId: randomUUID(), pid: process.pid, dataRoot: canonical } })}\n`);
+      }
+    });
+  });
+  const client = new SharedCoreClient(root);
+  let byteClient: SharedCoreClient | undefined;
+  try {
+    await new Promise<void>((resolvePromise, reject) => { owner.once('error', reject); owner.listen(endpoint, resolvePromise); });
+    await client.connect();
+    const pending = Array.from({ length: 16 }, () => client.call('task-load', { projectId: 'p', taskId: 't' }));
+    await assert.rejects(client.call('task-load', { projectId: 'p', taskId: 't' }), (error: Error & { code?: string }) => error.code === 'resource_limit');
+    client.close();
+    const settled = await Promise.allSettled(pending);
+    assert.equal(settled.every((result) => result.status === 'rejected'), true);
+
+    const createdByteClient = new SharedCoreClient(root);
+    byteClient = createdByteClient;
+    await createdByteClient.connect();
+    const largeRequest = { projectId: 'p', taskId: 't', padding: 'x'.repeat(120_000) };
+    const bytePending = Array.from({ length: 8 }, () => createdByteClient.call('task-load', largeRequest));
+    await assert.rejects(createdByteClient.call('task-load', largeRequest), (error: Error & { code?: string }) => error.code === 'resource_limit');
+    createdByteClient.close();
+    assert.equal((await Promise.allSettled(bytePending)).every((result) => result.status === 'rejected'), true);
+  } finally {
+    byteClient?.close();
+    client.close();
+    await new Promise<void>((resolvePromise) => owner.close(() => resolvePromise()));
+    try { unlinkSync(endpoint); } catch { /* owner close removed it */ }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('peer resets and nonreading IPC clients are isolated from the healthy MCP connection', async (t) => {
+  if (process.platform !== 'linux') { t.skip('Stage 2 runtime is tested on Linux only'); return; }
+  const root = await mkdtemp(join(tmpdir(), 'memories-peer-failure-'));
+  const setup = new MemoriesStore(root);
+  setup.registerProject({ id: 'peer-project', name: 'Peer failure fixture' });
+  setup.createTask({ id: 'peer-task', projectId: 'peer-project', objective: 'Bound socket output' });
+  for (let i = 0; i < 20; i++) setup.saveCheckpoint({
+    projectId: 'peer-project', taskId: 'peer-task', dedupeKey: `large-${i}`, summary: `payload-${i}`, details: 'x'.repeat(20_000),
+    sessionAgent: 'fixture', workspace: '/synthetic', coverage: { status: 'partial' }, sources: Array.from({ length: 50 }, () => ({ reference: 's'.repeat(2_000), kind: 'other' as const, note: 'n'.repeat(1_000) })),
+  });
+  setup.close();
+  const marker = join(root, 'request-started');
+  const outboundTrace = join(root, 'outbound-trace.json');
+  const healthy = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '500', MEMORIES_TEST_REQUEST_STARTED_FILE: marker, MEMORIES_TEST_OUTBOUND_TRACE_FILE: outboundTrace });
+  try {
+    await healthy.client.connect(healthy.transport);
+    const identityBeforeResource = await healthy.client.readResource({ uri: 'memories://runtime/identity' });
+    const identityBefore = JSON.parse(identityBeforeResource.contents[0] && 'text' in identityBeforeResource.contents[0] ? identityBeforeResource.contents[0].text : '{}') as { pid: number; coreId: string };
+    const referencePacket = await healthy.client.callTool({ name: 'task_load', arguments: { projectId: 'peer-project', taskId: 'peer-task' } });
+    assert.ok(Buffer.byteLength(JSON.stringify(referencePacket.structuredContent)) > 3_000_000, 'nonreading fixture produces multi-megabyte core responses');
+    const endpoint = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
+    try { unlinkSync(marker); } catch { /* marker is absent before the test peer */ }
+    const reset = createConnection(endpoint);
+    reset.on('error', () => {});
+    await new Promise<void>((resolvePromise, reject) => { reset.once('connect', resolvePromise); reset.once('error', reject); });
+    reset.write(`${JSON.stringify({ id: randomUUID(), request: { op: 'task-load', input: { projectId: 'peer-project', taskId: 'peer-task' } } })}\n`);
+    reset.destroy();
+    const requestDeadline = Date.now() + 2_000;
+    while (!existsSync(marker) && Date.now() < requestDeadline) await delay(10);
+    assert.equal(existsSync(marker), true, 'core accepted the request before the peer reset');
+    await delay(600);
+
+    const slow = createConnection(endpoint);
+    slow.on('error', () => {});
+    await new Promise<void>((resolvePromise, reject) => { slow.once('connect', resolvePromise); slow.once('error', reject); });
+    try { unlinkSync(marker); } catch { /* Request marker was already cleared before the prior peer. */ }
+    const requests = Array.from({ length: 8 }, () => `${JSON.stringify({ id: randomUUID(), request: { op: 'task-load', input: { projectId: 'peer-project', taskId: 'peer-task' } } })}\n`).join('');
+    slow.write(requests);
+    const slowDeadline = Date.now() + 2_000;
+    while (!existsSync(marker) && Date.now() < slowDeadline) await delay(10);
+    assert.equal(existsSync(marker), true, 'core accepted work from the nonreading peer');
+    const outboundDeadline = Date.now() + 4_000;
+    let trace = '';
+    while (Date.now() < outboundDeadline) {
+      trace = existsSync(outboundTrace) ? await readFile(outboundTrace, 'utf8') : '';
+      if (trace.split('\n').some((line) => line.includes('"rejected":true'))) break;
+      await delay(20);
+    }
+    assert.ok(trace.split('\n').some((line) => line.includes('"rejected":true')), 'core rejects queued responses when an unacknowledging peer exceeds the byte budget');
+    slow.destroy();
+    const identityAfterResource = await healthy.client.readResource({ uri: 'memories://runtime/identity' });
+    const identityAfter = JSON.parse(identityAfterResource.contents[0] && 'text' in identityAfterResource.contents[0] ? identityAfterResource.contents[0].text : '{}') as { pid: number; coreId: string };
+    assert.deepEqual(identityAfter, identityBefore, 'one peer failure does not terminate or replace the shared core');
+  } finally {
+    await healthy.client.close();
+    await delay(1_050);
+    await rm(root, { recursive: true, force: true });
   }
 });

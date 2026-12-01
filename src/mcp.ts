@@ -5,6 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { SharedCoreClient, runCoreMode } from './shared-core.ts';
 import { createTaskInput, defaultDataRoot, loadTaskInput, registerProjectInput, saveCheckpointInput } from './storage.ts';
+import { MAX_MCP_FRAME_BYTES } from './runtime-limits.ts';
 
 const dataDirIndex = process.argv.indexOf('--data-dir');
 const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDataRoot() : defaultDataRoot();
@@ -37,7 +38,8 @@ server.resource('runtime-identity', 'memories://runtime/identity', async (uri) =
 async function run(): Promise<void> {
   if (await runCoreMode(process.argv.slice(2))) return;
   await core.connect();
-  const transport = new StdioServerTransport();
+  const transport = new StdioServerTransport(undefined, undefined, { maxBufferSize: MAX_MCP_FRAME_BYTES });
+  transport.onerror = (error) => stderr.write(`Memories MCP transport: ${error.message}\n`);
   await server.connect(transport);
   stdin.on('close', () => { core.close(); });
   process.once('SIGTERM', () => { core.close(); void server.close(); });

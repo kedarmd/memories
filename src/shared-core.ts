@@ -1,19 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { MemoriesStore, type CreateTask, type LoadTask, type RegisterProject, type SaveCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, MemoriesStore, type CreateTask, type LoadTask, type RegisterProject, type SaveCheckpoint } from './storage.ts';
 
 const MAX_REQUEST = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
 const MAX_CLIENTS = 32;
 const MAX_INFLIGHT = 64;
+const MAX_PENDING_PER_CLIENT = 8;
+const MAX_CLIENT_PENDING = 16;
+const MAX_CLIENT_PENDING_BYTES = 1_000_000;
+const MAX_OUTBOUND_BYTES_PER_CLIENT = 4_000_000;
 const STARTUP_MS = 5_000;
 const REQUEST_MS = 10_000;
 const idleMs = 1_000;
@@ -27,6 +30,7 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
+  z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
 type Request = z.infer<typeof RequestSchema>;
 type CoreResponse = { id: string; ok: true; result: unknown } | { id: string; ok: false; error: { code: string; message: string } };
@@ -40,7 +44,7 @@ export function parseCoreIdentity(value: unknown, expectedDataRoot: string): z.i
 function paths(root: string): { root: string; dir: string; socket: string; lock: string } {
   const canonical = realpathSync(resolve(root));
   const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 32);
-  const dir = join(tmpdir(), `memories-${process.getuid?.() ?? 'user'}`);
+  const dir = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`);
   let created = false;
   try { mkdirSync(dir, { mode: 0o700 }); created = true; }
   catch (error) { if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') throw error; }
@@ -62,9 +66,20 @@ function classify(error: unknown): { code: string; message: string } {
   return { code, message };
 }
 
-function writeLine(socket: Socket, value: unknown): void {
+function writeLine(socket: Socket, value: unknown, outbound: Map<Socket, { bytes: number; responses: Map<string, number> }>): void {
   const line = `${JSON.stringify(value)}\n`;
-  if (Buffer.byteLength(line) > MAX_RESPONSE_BYTES) { socket.destroy(new Error('Response exceeds configured limit')); return; }
+  const bytes = Buffer.byteLength(line);
+  const id = (value as { id?: unknown }).id;
+  if (typeof id !== 'string') { socket.destroy(new Error('Core response is missing its request ID')); return; }
+  const state = outbound.get(socket) ?? { bytes: 0, responses: new Map<string, number>() };
+  if (bytes > MAX_RESPONSE_BYTES || state.bytes + bytes > MAX_OUTBOUND_BYTES_PER_CLIENT || socket.writableLength + bytes > MAX_OUTBOUND_BYTES_PER_CLIENT) {
+    if (process.env.MEMORIES_TEST_OUTBOUND_TRACE_FILE) writeFileSync(process.env.MEMORIES_TEST_OUTBOUND_TRACE_FILE, JSON.stringify({ prior: state.bytes, bytes, writableLength: socket.writableLength, rejected: true, id }), { mode: 0o600 });
+    socket.destroy(new Error('Core client exceeded outbound IPC limit'));
+    return;
+  }
+  state.bytes += bytes;
+  state.responses.set(id, bytes);
+  outbound.set(socket, state);
   socket.write(line);
 }
 
@@ -90,7 +105,7 @@ function probe(socketPath: string, timeoutMs: number): Promise<Probe> {
 
 async function runCore(root: string): Promise<void> {
   if (process.platform !== 'linux') throw new Error('The shared core currently supports Linux only');
-  const endpoint = paths(root);
+  const endpoint = paths(ensurePrivateDataRoot(root));
   const ownerExisted = existsSync(endpoint.lock);
   if (ownerExisted) {
     const existingOwner = lstatSync(endpoint.lock);
@@ -133,6 +148,8 @@ async function runCore(root: string): Promise<void> {
   const clients = new Set<Socket>();
   const cancelled = new Set<string>();
   const activeRequests = new Set<string>();
+  const pendingBySocket = new Map<Socket, number>();
+  const outboundBySocket = new Map<Socket, { bytes: number; responses: Map<string, number> }>();
   let inflight = 0;
   let closing = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -146,7 +163,7 @@ async function runCore(root: string): Promise<void> {
       owner.close(); store.close();
       process.exit(0);
     });
-    for (const client of clients) client.end();
+    for (const client of clients) client.destroy();
   };
   const scheduleIdle = () => {
     if (closing || clients.size || inflight) return;
@@ -158,17 +175,26 @@ async function runCore(root: string): Promise<void> {
     clients.add(socket);
     if (idle) clearTimeout(idle);
     let buffer = '';
+    pendingBySocket.set(socket, 0);
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => {
       buffer += chunk;
       if (Buffer.byteLength(buffer) > MAX_REQUEST) { socket.destroy(); return; }
       const lines = buffer.split('\n'); buffer = lines.pop() ?? '';
       for (const line of lines) if (line) {
-        if (inflight >= MAX_INFLIGHT) { socket.destroy(); return; }
+        const pendingForSocket = pendingBySocket.get(socket) ?? 0;
+        if (inflight >= MAX_INFLIGHT || pendingForSocket >= MAX_PENDING_PER_CLIENT) { socket.destroy(); return; }
+        pendingBySocket.set(socket, pendingForSocket + 1);
         void handle(socket, line);
       }
     });
-    socket.on('close', () => { clients.delete(socket); scheduleIdle(); });
+    socket.on('error', () => { socket.destroy(); });
+    socket.on('close', () => {
+      clients.delete(socket);
+      pendingBySocket.delete(socket);
+      outboundBySocket.delete(socket);
+      scheduleIdle();
+    });
   });
   const handle = async (socket: Socket, line: string) => {
     let id = 'invalid';
@@ -177,12 +203,23 @@ async function runCore(root: string): Promise<void> {
       const envelope = z.object({ id: z.string().uuid(), request: RequestSchema }).strict().parse(JSON.parse(line) as unknown);
       id = envelope.id;
       const request = envelope.request;
+      if (request.op === 'ack') {
+        const output = outboundBySocket.get(socket);
+        const size = output?.responses.get(request.responseId);
+        if (output && size !== undefined) {
+          output.responses.delete(request.responseId);
+          output.bytes -= size;
+          if (output.responses.size === 0) outboundBySocket.delete(socket);
+        }
+        return;
+      }
       if (request.op === 'cancel') {
         if (activeRequests.has(request.requestId)) cancelled.add(request.requestId);
-        writeLine(socket, { id, ok: true, result: { cancelled: activeRequests.has(request.requestId) } });
+        writeLine(socket, { id, ok: true, result: { cancelled: activeRequests.has(request.requestId) } }, outboundBySocket);
         return;
       }
       activeRequests.add(id);
+      if (process.env.MEMORIES_TEST_REQUEST_STARTED_FILE) writeFileSync(process.env.MEMORIES_TEST_REQUEST_STARTED_FILE, id, { mode: 0o600 });
       // Used only by the isolated process-level cancellation fixture. Production defaults to zero.
       const delay = Number(process.env.MEMORIES_TEST_REQUEST_DELAY_MS ?? '0');
       if (request.op !== 'identity' && Number.isFinite(delay) && delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(delay, 5_000)));
@@ -199,17 +236,21 @@ async function runCore(root: string): Promise<void> {
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
+      if (request.op === 'checkpoint-save' && process.env.MEMORIES_TEST_COMMITTED_FILE) writeFileSync(process.env.MEMORIES_TEST_COMMITTED_FILE, JSON.stringify(result), { mode: 0o600 });
       const responseDelay = Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0');
       if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
-      writeLine(socket, { id, ok: true, result });
+      writeLine(socket, { id, ok: true, result }, outboundBySocket);
     } catch (error) {
       const parsed = classify(error);
       if (error instanceof Error && 'code' in error && error.code === 'cancelled') parsed.code = 'cancelled';
-      writeLine(socket, { id, ok: false, error: parsed });
+      writeLine(socket, { id, ok: false, error: parsed }, outboundBySocket);
     } finally {
       activeRequests.delete(id);
       cancelled.delete(id);
       inflight--;
+      const pendingForSocket = Math.max(0, (pendingBySocket.get(socket) ?? 1) - 1);
+      if (pendingForSocket) pendingBySocket.set(socket, pendingForSocket);
+      else pendingBySocket.delete(socket);
       scheduleIdle();
     }
   };
@@ -239,13 +280,13 @@ export class SharedCoreClient {
   identity: { protocolVersion: number; coreId: string; pid: number; dataRoot: string } | undefined;
   #socket: Socket | undefined;
   #buffer = '';
-  readonly #pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; signal?: AbortSignal; abort?: () => void }>();
+  #pendingBytes = 0;
+  readonly #pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; bytes: number; signal?: AbortSignal; abort?: () => void }>();
   constructor(dataRoot: string) { this.#root = resolve(z.string().trim().min(1).max(4_096).parse(dataRoot)); }
 
   async connect(): Promise<void> {
     if (process.platform !== 'linux') throw new Error('The shared core currently supports Linux only');
-    mkdirSync(this.#root, { recursive: true, mode: 0o700 });
-    const endpoint = paths(this.#root);
+    const endpoint = paths(ensurePrivateDataRoot(this.#root));
     const deadline = Date.now() + STARTUP_MS;
     let lastError: unknown;
     let candidate: ChildProcess | undefined;
@@ -283,21 +324,31 @@ export class SharedCoreClient {
     throw new Error(`Unable to connect to shared core within ${STARTUP_MS} ms: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
   }
 
-  async call(op: Exclude<Request['op'], 'cancel'>, input?: unknown, signal?: AbortSignal): Promise<unknown> {
+  async call(op: Exclude<Request['op'], 'cancel' | 'ack'>, input?: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!this.#socket || this.#socket.destroyed) throw new Error('Core connection is closed');
+    if (this.#pending.size >= MAX_CLIENT_PENDING) throw Object.assign(new Error('Shared core client pending request limit exceeded'), { code: 'resource_limit' });
     const request = op === 'identity' ? { op } : { op, input };
     const id = randomUUID();
+    const line = `${JSON.stringify({ id, request })}\n`;
+    const requestBytes = Buffer.byteLength(line);
+    if (requestBytes > MAX_REQUEST) throw Object.assign(new Error('Shared core request exceeds configured limit'), { code: 'resource_limit' });
+    if (this.#pendingBytes + requestBytes > MAX_CLIENT_PENDING_BYTES) throw Object.assign(new Error('Shared core client outbound byte limit exceeded'), { code: 'resource_limit' });
     return await new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => { this.#pending.delete(id); reject(new Error('Shared core request timed out')); }, REQUEST_MS);
+      const timer = setTimeout(() => {
+        this.#settle(id, new Error('Shared core request timed out'));
+        this.#sendCancel(id);
+      }, REQUEST_MS);
       const abort = signal ? () => {
-        const socket = this.#socket;
-        if (socket && !socket.destroyed) socket.write(`${JSON.stringify({ id: randomUUID(), request: { op: 'cancel', requestId: id } })}\n`);
+        this.#sendCancel(id);
       } : undefined;
       if (signal?.aborted) { clearTimeout(timer); reject(new Error('Request cancelled before send')); return; }
-      const entry = { resolve: resolvePromise, reject, timer, ...(signal === undefined ? {} : { signal }), ...(abort === undefined ? {} : { abort }) };
+      const entry = { resolve: resolvePromise, reject, timer, bytes: requestBytes, ...(signal === undefined ? {} : { signal }), ...(abort === undefined ? {} : { abort }) };
       this.#pending.set(id, entry);
+      this.#pendingBytes += requestBytes;
       signal?.addEventListener('abort', abort!, { once: true });
-      this.#socket!.write(`${JSON.stringify({ id, request })}\n`);
+      const socket = this.#socket!;
+      socket.write(line);
+      if (socket.writableLength > MAX_OUTBOUND_BYTES_PER_CLIENT) socket.destroy(new Error('Core client exceeded outbound IPC limit'));
     });
   }
 
@@ -305,13 +356,8 @@ export class SharedCoreClient {
     const socket = this.#socket;
     this.#socket = undefined;
     this.identity = undefined;
-    if (socket) socket.end();
-    for (const [id, pending] of this.#pending) {
-      clearTimeout(pending.timer);
-      if (pending.signal && pending.abort) pending.signal.removeEventListener('abort', pending.abort);
-      pending.reject(new Error('Core connection closed'));
-      this.#pending.delete(id);
-    }
+    if (socket) socket.destroy();
+    for (const id of this.#pending.keys()) this.#settle(id, new Error('Core connection closed'));
   }
 
   async #open(socketPath: string, timeoutMs: number): Promise<Socket> {
@@ -322,7 +368,7 @@ export class SharedCoreClient {
         clearTimeout(timer); socket.setEncoding('utf8');
         socket.on('data', (chunk: string) => this.#onData(chunk));
         socket.on('close', () => this.close());
-        socket.on('error', (error) => { for (const entry of this.#pending.values()) { clearTimeout(entry.timer); entry.reject(error); } this.#pending.clear(); });
+        socket.on('error', (error) => { for (const id of this.#pending.keys()) this.#settle(id, error); });
         resolvePromise(socket);
       });
       socket.once('error', (error) => { clearTimeout(timer); reject(error); });
@@ -342,12 +388,37 @@ export class SharedCoreClient {
       ]).parse(JSON.parse(line) as unknown); }
       catch { this.close(); return; }
       const pending = this.#pending.get(response.id);
+      this.#sendAck(response.id);
       if (!pending) continue;
-      this.#pending.delete(response.id); clearTimeout(pending.timer);
+      this.#pending.delete(response.id); this.#pendingBytes -= pending.bytes; clearTimeout(pending.timer);
       if (pending.signal && pending.abort) pending.signal.removeEventListener('abort', pending.abort);
       if (response.ok) pending.resolve(response.result);
       else pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code }));
     }
+  }
+
+  #settle(id: string, error: Error): void {
+    const pending = this.#pending.get(id);
+    if (!pending) return;
+    this.#pending.delete(id);
+    this.#pendingBytes -= pending.bytes;
+    clearTimeout(pending.timer);
+    if (pending.signal && pending.abort) pending.signal.removeEventListener('abort', pending.abort);
+    pending.reject(error);
+  }
+
+  #sendCancel(id: string): void {
+    const socket = this.#socket;
+    if (!socket || socket.destroyed) return;
+    const line = `${JSON.stringify({ id: randomUUID(), request: { op: 'cancel', requestId: id } })}\n`;
+    if (socket.writableLength + Buffer.byteLength(line) <= MAX_OUTBOUND_BYTES_PER_CLIENT) socket.write(line);
+  }
+
+  #sendAck(responseId: string): void {
+    const socket = this.#socket;
+    if (!socket || socket.destroyed) return;
+    const line = `${JSON.stringify({ id: randomUUID(), request: { op: 'ack', responseId } })}\n`;
+    if (socket.writableLength + Buffer.byteLength(line) <= MAX_OUTBOUND_BYTES_PER_CLIENT) socket.write(line);
   }
 
   #spawnCore(root: string): ChildProcess {

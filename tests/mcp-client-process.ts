@@ -49,7 +49,7 @@ const identity = JSON.parse(firstResource && 'text' in firstResource ? firstReso
 let invalidRejected = false;
 try { invalidRejected = Boolean((await client.callTool({ name: 'task_create', arguments: { projectId, id: taskId } })).isError); } catch { invalidRejected = true; }
 let oversizedRejected = false;
-try { oversizedRejected = Boolean((await client.callTool({ name: 'register_project', arguments: { id: `oversized-${role}`, name: 'x'.repeat(128_001) } })).isError); } catch { oversizedRejected = true; }
+try { oversizedRejected = Boolean((await client.callTool({ name: 'register_project', arguments: { id: `oversized-${role}`, name: 'x'.repeat(4_001) } })).isError); } catch { oversizedRejected = true; }
 let unknownRejected = false;
 try { unknownRejected = Boolean((await client.callTool({ name: 'not_a_memories_operation', arguments: {} })).isError); } catch { unknownRejected = true; }
 
