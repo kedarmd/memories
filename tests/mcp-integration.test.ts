@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { parseCoreIdentity, SharedCoreClient } from '../src/shared-core.ts';
+import { MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseCoreIdentity, SharedCoreClient } from '../src/shared-core.ts';
+import { LineFrameDecoder } from '../src/line-framing.ts';
 import { MemoriesStore } from '../src/storage.ts';
 import { MAX_MCP_FRAME_BYTES } from '../src/runtime-limits.ts';
 import { PassThrough } from 'node:stream';
@@ -27,6 +28,29 @@ test('core identity rejects incompatible IPC protocols and canonical roots', () 
   assert.equal(parseCoreIdentity(identity, '/synthetic/data-root').protocolVersion, 1);
   assert.throws(() => parseCoreIdentity({ ...identity, protocolVersion: 2 }, '/synthetic/data-root'));
   assert.throws(() => parseCoreIdentity(identity, '/synthetic/other-root'));
+});
+
+test('IPC frame limits apply per newline frame across fragments and coalesced batches', () => {
+  for (const limit of [MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES]) {
+    const makeFrame = (id: string) => {
+      const body = Buffer.from(JSON.stringify({ id, ok: true, result: 'valid' }));
+      const padding = limit - body.length - 1;
+      assert.ok(padding > 0);
+      return Buffer.concat([Buffer.alloc(padding, 0x20), body, Buffer.from('\n')]);
+    };
+    const frames = ['frame-one', 'frame-two', 'frame-three'].map(makeFrame);
+    assert.ok(frames.every((frame) => frame.length === limit));
+    const decoder = new LineFrameDecoder(limit);
+    const received: string[] = [];
+    const split = Math.floor(frames[0]!.length / 2);
+    decoder.push(frames[0]!.subarray(0, split), (frame) => received.push(frame.toString()));
+    // This chunk contains the rest of one fragmented frame and two additional
+    // individually valid frames; its aggregate size is far above the limit.
+    decoder.push(Buffer.concat([frames[0]!.subarray(split), frames[1]!, frames[2]!]), (frame) => received.push(frame.toString()));
+    assert.equal(received.length, 3);
+    assert.deepEqual(received.map((frame) => (JSON.parse(frame) as { id: string }).id), ['frame-one', 'frame-two', 'frame-three']);
+    assert.throws(() => decoder.push(Buffer.concat([Buffer.alloc(limit, 0x20), Buffer.from('\n')]), () => {}), /IPC frame exceeds/);
+  }
 });
 
 test('unsafe data roots fail before core or client creates application files', async (t) => {
@@ -294,7 +318,7 @@ test('SIGKILL preserves an MCP checkpoint and simultaneous reconnects elect one 
   const openedClients: Client[] = [];
   try {
     const committedFile = join(root, 'commit-marker.json');
-    const first = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '5000', MEMORIES_TEST_COMMITTED_FILE: committedFile });
+    const first = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '5000', MEMORIES_TEST_RESPONSE_DELAY_KEY: 'restart-key', MEMORIES_TEST_COMMITTED_FILE: committedFile, MEMORIES_TEST_COMMITTED_KEY: 'restart-key' });
     openedClients.push(first.client);
     await first.client.connect(first.transport);
     const firstResource = await first.client.readResource({ uri: 'memories://runtime/identity' });
@@ -303,6 +327,18 @@ test('SIGKILL preserves an MCP checkpoint and simultaneous reconnects elect one 
     const endpoint = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
     assert.equal(lstatSync(endpoint).mode & 0o777, 0o600);
     assert.equal(lstatSync(join(root, '.memories-core-owner.sqlite')).mode & 0o777, 0o600);
+
+    const acknowledged = await first.client.callTool({ name: 'checkpoint_save', arguments: {
+      projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'acknowledged-before-kill', summary: 'acknowledged checkpoint before SIGKILL',
+      details: 'The MCP caller received a saved receipt before the owning core was killed.', sessionAgent: 'fixture', sessionId: 'acknowledged-session', workspace: '/synthetic',
+      coverage: { status: 'complete', notes: 'acknowledged through real MCP' },
+      sources: [{ reference: 'src/acknowledged-fixture.ts', kind: 'file', note: 'acknowledged caller attribution' }],
+    } });
+    assert.equal(acknowledged.isError, undefined, 'the first MCP client receives the acknowledged checkpoint result');
+    const acknowledgedSaved = (acknowledged.structuredContent as { result: { id: string; status: string; verification: string; sources: Array<{ reference: string; verification: string }> } }).result;
+    assert.equal(acknowledgedSaved.status, 'saved');
+    assert.equal(acknowledgedSaved.verification, 'unverified');
+    assert.deepEqual(acknowledgedSaved.sources.map((source) => [source.reference, source.verification]), [['src/acknowledged-fixture.ts', 'unverified']]);
 
     const pendingSave = first.client.callTool({ name: 'checkpoint_save', arguments: {
       projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'restart-key', summary: 'committed through MCP before SIGKILL',
@@ -342,8 +378,28 @@ test('SIGKILL preserves an MCP checkpoint and simultaneous reconnects elect one 
     ]);
     const loadedAContent = loadedA.structuredContent as Record<string, unknown> | undefined;
     const loadedBContent = loadedB.structuredContent as Record<string, unknown> | undefined;
-    assert.equal((loadedAContent?.result as { checkpoints: Array<{ id: string; summary: string; sources: Array<{ reference: string; verification: string }> }> }).checkpoints[0]?.id, committed.id);
-    assert.equal((loadedBContent?.result as { checkpoints: Array<{ id: string }> }).checkpoints[0]?.id, committed.id);
+    const checkpointsA = (loadedAContent?.result as { checkpoints: Array<{ id: string; dedupeKey: string; summary: string; verification: string; sessionId: string | null; sources: Array<{ reference: string; verification: string }> }> }).checkpoints;
+    const checkpointsB = (loadedBContent?.result as { checkpoints: Array<{ id: string; dedupeKey: string; summary: string }> }).checkpoints;
+    const recoveredAcknowledged = checkpointsA.find((checkpoint) => checkpoint.dedupeKey === 'acknowledged-before-kill');
+    const recoveredUncertain = checkpointsA.find((checkpoint) => checkpoint.dedupeKey === 'restart-key');
+    assert.equal(recoveredAcknowledged?.id, acknowledgedSaved.id);
+    assert.equal(recoveredAcknowledged?.summary, 'acknowledged checkpoint before SIGKILL');
+    assert.equal(recoveredAcknowledged?.verification, 'unverified');
+    assert.equal(recoveredAcknowledged?.sessionId, 'acknowledged-session');
+    assert.deepEqual(recoveredAcknowledged?.sources.map((source) => [source.reference, source.verification]), [['src/acknowledged-fixture.ts', 'unverified']]);
+    assert.equal(recoveredUncertain?.id, committed.id);
+    assert.equal(recoveredUncertain?.summary, 'committed through MCP before SIGKILL');
+    assert.ok(checkpointsB.some((checkpoint) => checkpoint.id === acknowledgedSaved.id && checkpoint.dedupeKey === 'acknowledged-before-kill'));
+    assert.ok(checkpointsB.some((checkpoint) => checkpoint.id === committed.id && checkpoint.dedupeKey === 'restart-key'));
+    const acknowledgedRetry = await replacementA.client.callTool({ name: 'checkpoint_save', arguments: {
+      projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'acknowledged-before-kill', summary: 'changed acknowledged retry', details: 'must retain acknowledged commit',
+      sessionAgent: 'different retry agent', workspace: '/different', coverage: { status: 'partial' }, sources: [],
+    } });
+    const retriedAcknowledged = (acknowledgedRetry.structuredContent as { result: { id: string; summary: string; sessionId: string; sources: Array<{ reference: string; verification: string }> } }).result;
+    assert.equal(retriedAcknowledged.id, acknowledgedSaved.id);
+    assert.equal(retriedAcknowledged.summary, 'acknowledged checkpoint before SIGKILL');
+    assert.equal(retriedAcknowledged.sessionId, 'acknowledged-session');
+    assert.deepEqual(retriedAcknowledged.sources.map((source) => [source.reference, source.verification]), [['src/acknowledged-fixture.ts', 'unverified']]);
     const retry = await replacementA.client.callTool({ name: 'checkpoint_save', arguments: {
       projectId: 'restart-project', taskId: 'restart-task', dedupeKey: 'restart-key', summary: 'changed retry payload', details: 'must retain original commit',
       sessionAgent: 'different retry agent', workspace: '/different', coverage: { status: 'partial' }, sources: [],
@@ -533,7 +589,8 @@ test('peer resets and nonreading IPC clients are isolated from the healthy MCP c
   setup.close();
   const marker = join(root, 'request-started');
   const outboundTrace = join(root, 'outbound-trace.json');
-  const healthy = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '500', MEMORIES_TEST_REQUEST_STARTED_FILE: marker, MEMORIES_TEST_OUTBOUND_TRACE_FILE: outboundTrace });
+  const peerStats = join(root, 'peer-stats.json');
+  const healthy = startMcpClient(root, { MEMORIES_TEST_RESPONSE_DELAY_MS: '500', MEMORIES_TEST_REQUEST_STARTED_FILE: marker, MEMORIES_TEST_OUTBOUND_TRACE_FILE: outboundTrace, MEMORIES_TEST_PEER_STATS_FILE: peerStats });
   try {
     await healthy.client.connect(healthy.transport);
     const identityBeforeResource = await healthy.client.readResource({ uri: 'memories://runtime/identity' });
@@ -541,16 +598,25 @@ test('peer resets and nonreading IPC clients are isolated from the healthy MCP c
     const referencePacket = await healthy.client.callTool({ name: 'task_load', arguments: { projectId: 'peer-project', taskId: 'peer-task' } });
     assert.ok(Buffer.byteLength(JSON.stringify(referencePacket.structuredContent)) > 3_000_000, 'nonreading fixture produces multi-megabyte core responses');
     const endpoint = join('/tmp', `memories-${process.getuid?.() ?? 'user'}`, `${createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 32)}.sock`);
-    try { unlinkSync(marker); } catch { /* marker is absent before the test peer */ }
-    const reset = createConnection(endpoint);
-    reset.on('error', () => {});
-    await new Promise<void>((resolvePromise, reject) => { reset.once('connect', resolvePromise); reset.once('error', reject); });
-    reset.write(`${JSON.stringify({ id: randomUUID(), request: { op: 'task-load', input: { projectId: 'peer-project', taskId: 'peer-task' } } })}\n`);
-    reset.destroy();
-    const requestDeadline = Date.now() + 2_000;
-    while (!existsSync(marker) && Date.now() < requestDeadline) await delay(10);
-    assert.equal(existsSync(marker), true, 'core accepted the request before the peer reset');
-    await delay(600);
+    for (let i = 0; i < 3; i++) {
+      try { unlinkSync(marker); } catch { /* marker is absent before this request */ }
+      const reset = createConnection(endpoint);
+      reset.on('error', () => {});
+      await new Promise<void>((resolvePromise, reject) => { reset.once('connect', resolvePromise); reset.once('error', reject); });
+      reset.write(`${JSON.stringify({ id: randomUUID(), request: { op: 'task-load', input: { projectId: 'peer-project', taskId: 'peer-task' } } })}\n`);
+      const requestDeadline = Date.now() + 2_000;
+      while (!existsSync(marker) && Date.now() < requestDeadline) await delay(10);
+      assert.equal(existsSync(marker), true, 'core accepted the request before the peer reset');
+      reset.destroy();
+      const cleanupDeadline = Date.now() + 2_000;
+      let stats = { clients: -1, pending: -1, outboundPeers: -1, activeRequests: -1, inflight: -1 };
+      while (Date.now() < cleanupDeadline) {
+        stats = JSON.parse(await readFile(peerStats, 'utf8')) as typeof stats;
+        if (stats.clients === 1 && stats.pending === 0 && stats.outboundPeers === 0 && stats.activeRequests === 0 && stats.inflight === 0) break;
+        await delay(20);
+      }
+      assert.deepEqual(stats, { clients: 1, pending: 0, outboundPeers: 0, activeRequests: 0, inflight: 0 }, 'finished work on disconnected peers leaves no retained socket state');
+    }
 
     const slow = createConnection(endpoint);
     slow.on('error', () => {});
@@ -570,6 +636,10 @@ test('peer resets and nonreading IPC clients are isolated from the healthy MCP c
     }
     assert.ok(trace.split('\n').some((line) => line.includes('"rejected":true')), 'core rejects queued responses when an unacknowledging peer exceeds the byte budget');
     slow.destroy();
+    const healthyLoad = await healthy.client.callTool({ name: 'task_load', arguments: { projectId: 'peer-project', taskId: 'peer-task' } });
+    assert.equal(healthyLoad.isError, undefined, 'a real MCP tool call succeeds after peer failures');
+    const healthyPacket = healthyLoad.structuredContent as StructuredTaskLoad;
+    assert.equal(healthyPacket.result.checkpoints.length, 20);
     const identityAfterResource = await healthy.client.readResource({ uri: 'memories://runtime/identity' });
     const identityAfter = JSON.parse(identityAfterResource.contents[0] && 'text' in identityAfterResource.contents[0] ? identityAfterResource.contents[0].text : '{}') as { pid: number; coreId: string };
     assert.deepEqual(identityAfter, identityBefore, 'one peer failure does not terminate or replace the shared core');
