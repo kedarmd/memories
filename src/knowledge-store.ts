@@ -340,13 +340,20 @@ export class KnowledgeStore {
   providerWork(projectId: string, jobId: string, attemptId: string): RefreshProviderWork {
     const { consent, settings, commit, snapshot, grant } = this.#providerState(projectId, jobId, attemptId);
     const previous = new Map(this.#sections(projectId).map(({ citation }) => [citation.path, citation.blob]));
-    const paths = snapshot.sections.flatMap(({ citation }) =>
-      snapshot.mode !== 'incremental' || previous.get(citation.path) !== citation.blob ? [citation] : []);
-    const selectedPaths = new Set(paths.map(({ path }) => path));
+    const selected = snapshot.sections.filter(({ citation }) =>
+      snapshot.mode !== 'incremental' || previous.get(citation.path) !== citation.blob);
+    const selectedPaths = new Set(selected.map(({ citation }) => citation.path));
     const decisions = grant.categories.includes('historical-decision-proposals')
       ? this.#providerDecisions(projectId, selectedPaths) : [];
     const prioritizedPaths = new Set(decisions.flatMap(({ paths: decisionPaths }) => decisionPaths));
-    paths.sort((a, b) => Number(prioritizedPaths.has(b.path)) - Number(prioritizedPaths.has(a.path)));
+    // Spread the bounded sample across document categories before taking a second file from each.
+    const nextCategoryPosition = new Map<string, number>();
+    const paths = selected.map(({ category, citation }) => {
+      const position = nextCategoryPosition.get(category) ?? 0;
+      nextCategoryPosition.set(category, position + 1);
+      return { citation, position };
+    }).sort((a, b) => Number(prioritizedPaths.has(b.citation.path)) - Number(prioritizedPaths.has(a.citation.path)) ||
+      a.position - b.position).map(({ citation }) => citation);
     return { projectId, jobId, attemptId, commit, root: settings.git_root, model: consent.model,
       consentVersion: consent.version, paths, decisions };
   }
