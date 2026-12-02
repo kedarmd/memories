@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import Database from 'better-sqlite3';
 import { SharedCoreClient } from '../src/shared-core.ts';
 
 type RefreshRequest = { jobId: string; status: string };
 type RefreshResult = RefreshRequest & {
-  providerProposal?: { status: string };
+  providerProposal?: { status: string; observations: Array<{ proposalId: string; explanation: string }> };
   attempts: Array<{ manifest?: string | null }>;
 };
 
@@ -37,10 +38,12 @@ test('provider-backed refresh runs through the real shared worker and requires s
   const behavior = join(temp, 'fixture-behavior');
   const secret = 'sk-fixtureSyntheticToken123456';
   const checkpointText = 'fixture checkpoint content stays out of repository refresh';
+  const decisionText = 'Historically the billing service must enable invoices.';
+  const decisionProposalId = 'fixture-billing-decision';
   mkdirSync(repo);
   writeFileSync(behavior, 'valid');
   writeFileSync(fakeCodex, `#!/usr/bin/env node
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 const args=process.argv.slice(2);
 if (args[0] !== 'exec' || args[args.indexOf('--model')+1] !== 'fixture-repository-model') process.exit(7);
@@ -56,13 +59,20 @@ if (!source || !source.text.includes('fixturePinnedBilling') || !source.text.inc
 if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
 const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
-writeFileSync(${JSON.stringify(received)}, JSON.stringify({commit:input.commit, blob:source.blob, mode}));
+const signalPath=${JSON.stringify(received)};
+writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode}));
+renameSync(signalPath+'.tmp', signalPath);
+if (mode === 'forged' && input.decisions.length) process.exit(12);
+const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringify(decisionProposalId)});
+if (mode === 'semantic' && (!decision || !decision.text.includes(${JSON.stringify(decisionText)}))) process.exit(13);
 if (mode === 'block') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
 const proposal={status:'proposed-unverified', sections:[{title:'Billing overview', category:'business',
   markdown:'Invoice lifecycle uses the billing gateway in the committed implementation.', citations:[cite]}],
-  observations:[],uncertainties:[]};
+  observations:mode==='semantic' ? [{proposalId:decision.proposalId,
+    explanation:'The pinned invoice flag is false, which may conflict with the prior invoice requirement.',
+    citations:[cite]}] : [],uncertainties:[]};
 const output=args[args.indexOf('--output-last-message')+1];
 writeFileSync(output,JSON.stringify(proposal));
 `, { mode: 0o700 });
@@ -109,8 +119,11 @@ writeFileSync(output,JSON.stringify(proposal));
   await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
   assert.equal(existsSync(received), false, 'checkpoint provider consent never starts project inference');
   await client.call('executor-disable');
-  const configure = () => client.call('refresh-provider-configure', {
-    ...scope, provider: 'codex-cli', model: 'fixture-repository-model', consentCategories: ['pinned-repository-source'],
+  const configure = (shareDecisions = false) => client.call('refresh-provider-configure', {
+    ...scope, provider: 'codex-cli', model: 'fixture-repository-model',
+    consentCategories: shareDecisions
+      ? ['pinned-repository-source', 'historical-decision-proposals']
+      : ['pinned-repository-source'],
   });
   await configure();
   await assert.rejects(client.call('extraction-enqueue', {
@@ -149,12 +162,44 @@ writeFileSync(output,JSON.stringify(proposal));
   writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = false;\nconst api_key = "${secret}";\n`);
   git('add', 'billing.ts');
   git('commit', '-m', 'Change the pinned billing source');
+  const historical = await client.call('checkpoint-save', {
+    ...task, dedupeKey: 'historical-checkpoint', summary: 'A billing decision', details: checkpointText,
+    sessionAgent: 'codex', workspace: repo, coverage: { status: 'partial', notes: '' },
+    sources: [{ kind: 'file', reference: 'billing.ts' }],
+  }) as { id: string };
+  const db = new Database(join(root, 'memories.sqlite'));
+  try {
+    db.pragma('foreign_keys = ON');
+    const extractionJobId = 'fixture-decision-origin';
+    db.prepare(`INSERT INTO extraction_jobs(id,project_id,task_id,checkpoint_id,idempotency_key,request_hash,status,created_at,updated_at)
+      VALUES(?,?,?,?,'fixture','fixture','completed','2026-01-01','2026-01-01')`)
+      .run(extractionJobId, scope.projectId, task.taskId, historical.id);
+    db.prepare(`INSERT INTO extraction_proposals(id,project_id,task_id,job_id,checkpoint_id,payload,created_at)
+      VALUES(?,?,?,?,?,?,'2026-01-01')`)
+      .run(decisionProposalId, scope.projectId, task.taskId, extractionJobId, historical.id, JSON.stringify({
+        checkpointId: historical.id, status: 'proposed-unverified', uncertainties: [],
+        claims: [{ kind: 'decision', text: decisionText, epistemicStatus: 'reported', sourceReferences: ['billing.ts'], uncertainty: null }],
+      }));
+  } finally { db.close(); }
   writeFileSync(behavior, 'forged');
   const forged = await terminal(await enqueue());
   assert.equal(forged.status, 'review-required', JSON.stringify(forged));
   assert.ok(!forged.providerProposal, 'out-of-manifest lines never become a stored proposal');
   const beforeRevoke = JSON.stringify(await client.call('knowledge-inspect', scope));
   assert.match(beforeRevoke, new RegExp(first), 'forged output preserves the accepted commit');
+
+  await configure(true);
+  writeFileSync(behavior, 'semantic');
+  const reconciled = await terminal(await enqueue());
+  assert.equal(reconciled.status, 'review-required', JSON.stringify(reconciled));
+  assert.deepEqual(reconciled.providerProposal?.observations.map(({ proposalId }) => proposalId), [decisionProposalId]);
+  assert.match(reconciled.providerProposal?.observations[0]?.explanation ?? '', /may conflict/);
+  assert.doesNotMatch(JSON.stringify(reconciled.attempts), /Historically the billing service/);
+  assert.match(JSON.stringify(await client.call('knowledge-inspect', scope)), new RegExp(first));
+  assert.match(JSON.stringify(await client.call('task-load', task)), new RegExp(historical.id));
+  await client.call('knowledge-review', {
+    ...scope, reviewId: reconciled.jobId, resolution: 'dismiss', rationale: 'Keep the decision pending further verification.',
+  });
 
   writeFileSync(behavior, 'block');
   const running = await enqueue();
