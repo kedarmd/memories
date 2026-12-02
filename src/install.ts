@@ -124,10 +124,23 @@ function installer(args: string[]): void {
   const adaptersOnly = operation === 'disable' && capture;
   const home = resolve(process.env.HOME || homedir());
   const dataBase = process.env.XDG_DATA_HOME || join(home, '.local/share');
-  const data = resolve(dataOverride || process.env.MEMORIES_DATA_DIR || join(dataBase, 'memories'));
   const codex = resolve(process.env.CODEX_HOME || join(home, '.codex'));
   const opencode = resolve(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode'));
   const bin = join(home, '.local/bin/memories');
+  const statePath = join(home, '.local/bin/memories-install.json');
+  const stateText = file(statePath);
+  let previous: { dataDir: string; owned: string[] } | undefined;
+  if (stateText) {
+    try {
+      const value = JSON.parse(stateText) as { dataDir?: unknown; owned?: unknown };
+      if (typeof value.dataDir !== 'string' || !Array.isArray(value.owned) || !value.owned.every(item => typeof item === 'string')) throw new Error();
+      previous = { dataDir: value.dataDir, owned: value.owned };
+    } catch { throw new Error('Invalid Memories installer state file.'); }
+  }
+  const owned = new Set(previous?.owned ?? []);
+  const requestedData = resolve(dataOverride || process.env.MEMORIES_DATA_DIR || previous?.dataDir || join(dataBase, 'memories'));
+  if (previous && requestedData !== previous.dataDir) throw new Error('Memories is installed with a different data directory. Use the installed directory or uninstall first.');
+  const data = requestedData;
   const changes: Change[] = [];
 
   function plan(path: string, after?: Change['after']): void {
@@ -187,18 +200,20 @@ function installer(args: string[]): void {
     };
     const configured = server(content);
     const offset = content.indexOf(start);
+    if (offset < 0 && !installing) return;
     if (offset >= 0) {
       if (!isDeepStrictEqual(configured, expected) || !content.startsWith(entry, offset) || content.indexOf(start, offset + start.length) >= 0
           || server(content.slice(0, offset) + content.slice(offset + entry.length)) !== undefined) {
         throw new Error(`Conflicting managed MCP entry preserved: ${path}`);
       }
-      if (!installing) plan(path, { kind: 'file', value: content.slice(0, offset) + content.slice(offset + entry.length) });
+      if (!installing && owned.has(path)) { plan(path, { kind: 'file', value: content.slice(0, offset) + content.slice(offset + entry.length) }); owned.delete(path); }
     } else {
       if (configured !== undefined || content.includes(end)) throw new Error(`Conflicting MCP entry preserved: ${path}`);
       if (installing) {
         const next = content + (content && !content.endsWith('\n') ? '\n' : '') + entry;
         if (!isDeepStrictEqual(server(next), expected)) throw new Error(`Unable to safely edit TOML configuration: ${path}`);
         plan(path, { kind: 'file', value: next });
+        owned.add(path);
       }
     }
   }
@@ -220,8 +235,14 @@ function installer(args: string[]): void {
     if (matches.length > 1 || entries.some(candidate => JSON.stringify(candidate).includes(handler) && !isDeepStrictEqual(candidate, item))) {
       throw new Error(`Conflicting capture hook preserved: ${path}`);
     }
-    if (installing && !matches.length) plan(path, { kind: 'file', value: applyEdits(content, modify(content, [...keys, -1], item, { ...jsonOptions, isArrayInsertion: true })) });
-    if (!installing && matches.length) plan(path, { kind: 'file', value: removeJsonEntry(content, path, [...keys, matches[0]!]) });
+    if (installing && !matches.length) {
+      plan(path, { kind: 'file', value: applyEdits(content, modify(content, [...keys, -1], item, { ...jsonOptions, isArrayInsertion: true })) });
+      owned.add(path);
+    }
+    if (!installing && matches.length && owned.has(path)) {
+      plan(path, { kind: 'file', value: removeJsonEntry(content, path, [...keys, matches[0]!]) });
+      owned.delete(path);
+    }
   }
 
   function openCodeConfig(): void {
@@ -240,11 +261,19 @@ function installer(args: string[]): void {
     if (mcp !== undefined && !objectSchema.safeParse(mcp).success) throw new Error(`Invalid MCP object: ${path}`);
     const existing = objectAt(content, path, keys);
     if (existing !== undefined && !isDeepStrictEqual(existing, entry)) throw new Error(`Conflicting MCP entry preserved: ${path}`);
-    if (installing === (existing !== undefined)) return;
+    if (existing === undefined && !installing) return;
+    if (existing !== undefined) {
+      if (!installing && owned.has(path)) {
+        plan(path, { kind: 'file', value: removeJsonEntry(content, path, keys) });
+        owned.delete(path);
+      }
+      return;
+    }
     const value = installing
       ? applyEdits(content, modify(content, keys, entry, jsonOptions))
       : removeJsonEntry(content, path, keys);
     plan(path, { kind: 'file', value });
+    if (installing) owned.add(path);
   }
 
   function openCodeCapture(): void {
@@ -265,7 +294,16 @@ function installer(args: string[]): void {
     if (!adaptersOnly) { openCodeConfig(); skillFiles(opencode); }
     if (capture || !installing) openCodeCapture();
   }
-  if (installing || operation === 'uninstall') managed(bin, { kind: 'link', value: launcher }, installing);
+  if (installing) {
+    const before = snapshot(bin);
+    managed(bin, { kind: 'link', value: launcher }, true);
+    if (!before) owned.add(bin);
+  } else if (operation === 'uninstall' && owned.has(bin)) {
+    managed(bin, { kind: 'link', value: launcher }, false);
+    owned.delete(bin);
+  }
+  const stateAfter = operation === 'uninstall' ? undefined : JSON.stringify({ dataDir: data, owned: [...owned] }, null, 2) + '\n';
+  plan(statePath, stateAfter ? { kind: 'file', value: stateAfter } : undefined);
 
   console.log(`Data directory (preserved): ${data}`);
   if (!changes.length) console.log('Already in the requested state.');
