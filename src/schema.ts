@@ -166,3 +166,16 @@ export const knowledgeChanges = sqliteTable('knowledge_changes', {
   nextCitation: text('next_citation'),
   rationale: text('rationale').notNull(),
 }, (table) => [uniqueIndex('knowledge_change_scope').on(table.jobId, table.sectionId)]);
+
+export const refreshAttempts = sqliteTable('refresh_attempts', {
+  jobId: text('job_id').notNull().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  ordinal: integer('ordinal').notNull(),
+  status: text('status').notNull(),
+  startedAt: text('started_at').notNull(),
+  finishedAt: text('finished_at'),
+  error: text('error'),
+}, (table) => [
+  uniqueIndex('refresh_attempt_scope').on(table.jobId, table.ordinal),
+  check('refresh_attempt_ordinal_check', sql`${table.ordinal} BETWEEN 1 AND 3`),
+  check('refresh_attempt_status_check', sql`${table.status} IN ('running','completed','failed','review-required')`),
+]);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { configurePrimary, projectScope, refreshScope, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
+import { configurePrimary, projectScope, refreshScope, inspectRefresh, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
 import type { GitSnapshot, KnowledgeSection } from './knowledge-contracts.ts';
 import { analyzeGit, pinPrimary } from './knowledge-git.ts';
 import { searchKnowledge } from './knowledge-search.ts';
@@ -20,7 +20,7 @@ type Job = {
   revision: number;
   commit_id: string | null;
   base_job: string | null;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'review-required';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'review-required' | 'dismissed';
   attempts: number;
   snapshot: string | null;
   error: string | null;
@@ -39,7 +39,7 @@ export class KnowledgeStore {
   configure(raw: unknown) {
     const { projectId, branch } = configurePrimary.parse(raw);
     const localBranch = branch.replace(/^refs\/heads\//u, '');
-    if (!localBranch || localBranch.startsWith('-') || branch.startsWith('refs/') && !branch.startsWith('refs/heads/') ||
+    if (!localBranch || localBranch.startsWith('refs/') || localBranch.startsWith('-') || branch.startsWith('refs/') && !branch.startsWith('refs/heads/') ||
         /[\u0000-\u0020\u007f~^:?*\[\\]|\.\.|@\{/u.test(localBranch) ||
         localBranch.split('/').some((part) => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))) {
       throw new Error('Select a valid local branch name or refs/heads/... ref');
@@ -84,16 +84,21 @@ export class KnowledgeStore {
   }
 
   inspectJob(raw: unknown) {
-    const { projectId, jobId } = refreshScope.parse(raw);
+    const { projectId, jobId, offset = 0 } = inspectRefresh.parse(raw);
     const job = this.#job(projectId, jobId);
     if (!job) return null;
     const { snapshot } = job;
     const { sections, ...evidence } = snapshot ? JSON.parse(snapshot) as GitSnapshot : { sections: [] };
+    const { count: changeCount } = this.#db.prepare('SELECT count(*) AS count FROM knowledge_changes WHERE job_id=?')
+      .get(jobId) as {count: number};
     return {
       jobId: job.id, projectId: job.project_id, branch: job.branch, pinnedCommit: job.commit_id,
       status: job.status, attemptCount: job.attempts, error: job.error, evidence: snapshot ? evidence : null,
-      changes: this.#db.prepare('SELECT * FROM knowledge_changes WHERE job_id=? ORDER BY section_id LIMIT 20').all(jobId),
-      proposedSections: job.status === 'review-required' ? sections.slice(0, 20) : [],
+      changes: this.#db.prepare('SELECT * FROM knowledge_changes WHERE job_id=? ORDER BY section_id LIMIT 20 OFFSET ?').all(jobId, offset),
+      attempts: this.#db.prepare('SELECT ordinal,status,started_at,finished_at,error FROM refresh_attempts WHERE job_id=? ORDER BY ordinal').all(jobId),
+      proposedSections: sections.slice(offset, offset + 20),
+      proposalCount: sections.length, changeCount, offset,
+      nextOffset: offset + 20 < Math.max(sections.length, changeCount) ? offset + 20 : null,
       review: this.#db.prepare('SELECT * FROM knowledge_reviews WHERE id=?').get(jobId) ?? null,
     };
   }
@@ -121,7 +126,12 @@ export class KnowledgeStore {
   }
 
   recover() {
-    this.#db.prepare("UPDATE refresh_jobs SET status='failed', error='Core interrupted local Git analysis. Retry explicitly.' WHERE status='running'").run();
+    const error = 'Core interrupted local Git analysis. Retry explicitly.';
+    this.#db.transaction(() => {
+      this.#db.prepare("UPDATE refresh_attempts SET status='failed', finished_at=?, error=? WHERE status='running'")
+        .run(new Date().toISOString(), error);
+      this.#db.prepare("UPDATE refresh_jobs SET status='failed', error=? WHERE status='running'").run(error);
+    }).immediate();
   }
 
   async runNext(): Promise<boolean> {
@@ -131,14 +141,19 @@ export class KnowledgeStore {
       const settings = this.#settings(next.project_id);
       const baseJob = settings?.verified_job ?? null;
       this.#db.prepare("UPDATE refresh_jobs SET status='running',attempts=attempts+1,base_job=? WHERE id=?").run(baseJob, next.id);
-      return { ...next, base_job: baseJob, attempts: next.attempts + 1 };
+      const ordinal = next.attempts + 1;
+      this.#db.prepare("INSERT INTO refresh_attempts(job_id,ordinal,status,started_at) VALUES(?,?,'running',?)")
+        .run(next.id, ordinal, new Date().toISOString());
+      return { ...next, base_job: baseJob, attempts: ordinal };
     }).immediate();
     if (!job) return false;
     try {
       const settings = this.#settings(job.project_id);
       if (!settings || settings.revision !== job.revision || !job.commit_id) throw new Error('Refresh scope changed. Request a new refresh.');
+      const accepted = settings.verified_job ? this.#job(job.project_id, settings.verified_job) : undefined;
+      const acceptedNotes = accepted?.snapshot ? (JSON.parse(accepted.snapshot) as GitSnapshot).notes : [];
       const previous: GitSnapshot | null = settings.verified_commit && settings.verified_branch === job.branch
-        ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: [], sections: this.#sections(job.project_id) }
+        ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: acceptedNotes, sections: this.#sections(job.project_id) }
         : null;
       const snapshot = await analyzeGit(settings.git_root, job.commit_id, previous);
       const ref = await pinPrimary(settings.git_root, job.branch).catch(() => null);
@@ -147,17 +162,50 @@ export class KnowledgeStore {
         const reason = ref !== job.commit_id ? 'Primary ref moved or became unavailable during analysis.'
           : snapshot.coverage === 'partial' ? 'Evidence coverage is partial.'
           : snapshot.mode === 'fallback' || settings.verified_commit && settings.verified_branch !== job.branch
-            ? 'Previous evidence could not be carried forward by ancestry on the configured branch.' : null;
+            ? 'Previous evidence could not be carried forward by ancestry on the configured branch.'
+            : this.#decisionReview(job.project_id, previous, snapshot);
         if (reason) {
           this.#db.prepare("UPDATE refresh_jobs SET status='review-required',snapshot=?,error=? WHERE id=?").run(JSON.stringify(snapshot), reason, job.id);
           this.#db.prepare('INSERT INTO knowledge_reviews(id,reason) VALUES(?,?)').run(job.id, reason);
         } else this.#publish(job, snapshot, 'Ancestry and pinned Git tree evidence');
+        this.#finishAttempt(job, reason ? 'review-required' : 'completed', reason);
       }).immediate();
     } catch {
-      this.#db.prepare(`UPDATE refresh_jobs SET status='failed',error=? WHERE id=? AND status='running' AND attempts=?`)
-        .run('Pinned Git analysis failed or its scope changed. Verify the local ref and retry or request a new refresh.', job.id, job.attempts);
+      const error = 'Pinned Git analysis failed or its scope changed. Verify the local ref and retry or request a new refresh.';
+      this.#db.transaction(() => {
+        const changed = this.#db.prepare(`UPDATE refresh_jobs SET status='failed',error=? WHERE id=? AND status='running' AND attempts=?`)
+          .run(error, job.id, job.attempts);
+        if (changed.changes === 1) this.#finishAttempt(job, 'failed', error);
+      }).immediate();
     }
     return true;
+  }
+
+  #decisionReview(projectId: string, previous: GitSnapshot | null, snapshot: GitSnapshot): string | null {
+    if (!previous || snapshot.mode !== 'incremental') return null;
+    const next = new Map(snapshot.sections.map(({ citation }) => [citation.path, citation.blob]));
+    const changed = previous.sections.flatMap(({ citation }) => next.get(citation.path) === citation.blob ? [] : [citation.path]);
+    if (!changed.length) return null;
+    // A changed citation is a reason to review its decision. It is not proof the decision is obsolete.
+    const matches = this.#db.prepare(`
+      WITH recent AS (
+        SELECT id,payload FROM extraction_proposals WHERE project_id=?
+        ORDER BY created_at DESC,id LIMIT 100
+      )
+      SELECT DISTINCT recent.id FROM recent, json_each(recent.payload,'$.claims') AS claim,
+        json_each(claim.value,'$.sourceReferences') AS ref
+      WHERE json_extract(claim.value,'$.kind')='decision'
+        AND ref.value IN (SELECT value FROM json_each(?))
+      ORDER BY recent.id LIMIT 5
+    `).all(projectId, JSON.stringify(changed)) as Array<{ id: string }>;
+    if (!matches.length) return null;
+    return `Pinned source changed or disappeared for cited historical decision proposals (${matches.map(({ id }) => id).join(', ')}). Review their applicability before publishing.`;
+  }
+
+  #finishAttempt(job: Job, status: 'completed' | 'failed' | 'review-required', error: string | null) {
+    const update = this.#db.prepare(`UPDATE refresh_attempts SET status=?,finished_at=?,error=?
+      WHERE job_id=? AND ordinal=? AND status='running'`).run(status, new Date().toISOString(), error, job.id, job.attempts);
+    if (update.changes !== 1) throw new Error('Refresh attempt is no longer active');
   }
 
   #assertCurrent(job: Job, status: Job['status']) {
@@ -213,10 +261,10 @@ export class KnowledgeStore {
       if (resolution === 'accept') {
         this.#assertCurrent(job, 'review-required');
         const snapshot = JSON.parse(job.snapshot ?? 'null') as GitSnapshot;
-        this.#publish(job, snapshot, `Human review: ${rationale}`);
+        this.#publish(job, snapshot, `Explicit review: ${rationale}`);
       } else {
         const snapshot = JSON.parse(job.snapshot ?? 'null') as GitSnapshot;
-        this.#db.prepare('UPDATE refresh_jobs SET snapshot=? WHERE id=?').run(JSON.stringify({ ...snapshot, sections: [] }), job.id);
+        this.#db.prepare('UPDATE refresh_jobs SET status=\'dismissed\',snapshot=? WHERE id=?').run(JSON.stringify({ ...snapshot, sections: [] }), job.id);
       }
       return this.inspectJob({ projectId, jobId: reviewId });
     }).immediate();
@@ -234,6 +282,9 @@ export class KnowledgeStore {
       observedCommit: current?.revision === settings.revision ? head : null,
       freshness: current?.revision === settings.revision && head && head === current.verified_commit &&
         current.verified_branch === current.branch ? 'current-at-ref-check' : 'stale-or-unknown',
+      documents: [...new Set(sections.map(({ category }) => category))].map((id) => ({
+        id, sectionCount: sections.filter(({ category }) => category === id).length,
+      })),
       section: sectionId ? sections.find((section) => section.id === sectionId) ?? null : null,
       sections: sections.map(({ id, category, citation }) => ({ id, category, citation })),
       jobs: this.#db.prepare('SELECT id,status,commit_id,error FROM refresh_jobs WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20').all(projectId),

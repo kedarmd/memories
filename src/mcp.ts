@@ -7,7 +7,7 @@ import { SharedCoreClient, runCoreMode } from './shared-core.ts';
 import { associateSessionInput, createTaskInput, defaultDataRoot, enqueueExtractionInput, inspectExtractionInput, loadTaskBriefingInput, loadTaskInput, registerProjectInput, retryExtractionInput, saveCheckpointInput, updateCheckpointInput } from './storage.ts';
 import { MAX_MCP_FRAME_BYTES } from './runtime-limits.ts';
 
-import { configurePrimary, projectScope, refreshScope, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
+import { configurePrimary, projectScope, refreshScope, inspectRefresh, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
 
 const dataDirIndex = process.argv.indexOf('--data-dir');
 const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDataRoot() : defaultDataRoot();
@@ -42,7 +42,7 @@ addTool('extraction_retry', 'Explicitly retry one failed or review-required extr
 addTool('extraction_delete', 'Delete stored extraction proposal content while retaining the saved checkpoint and job audit status.', inspectExtractionInput, 'extraction-delete');
 addTool('refresh_configure', 'Explicitly select a local primary branch.', configurePrimary, 'refresh-configure');
 addTool('refresh_enqueue', 'Pin and queue explicit local Git refresh.', projectScope, 'refresh-enqueue');
-addTool('refresh_inspect', 'Inspect scoped refresh status and evidence.', refreshScope, 'refresh-inspect');
+addTool('refresh_inspect', 'Inspect scoped refresh status and evidence.', inspectRefresh, 'refresh-inspect');
 addTool('refresh_retry', 'Explicitly retry a failed refresh.', refreshScope, 'refresh-retry');
 addTool('knowledge_inspect', 'Inspect scoped current sections and reviews.', knowledgeInspect, 'knowledge-inspect');
 addTool('knowledge_search', 'Search current project knowledge and optional task continuity.', knowledgeSearch, 'knowledge-search');

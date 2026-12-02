@@ -79,7 +79,7 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
       ...sectionRows.map(({ lexical, ...row }) => {
         const citation = JSON.parse(row.citation) as GitCitation;
         return { lexical, item: {
-          kind: 'project-section' as const, ...row, citation, verification: 'git-tree' as const,
+          kind: 'project-section' as const, ...row, documentId: row.category, citation, verification: 'git-tree' as const,
           freshness: citation.commit === primary?.verified_commit ? freshness : 'citation-commit-mismatch',
         } };
       }),

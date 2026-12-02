@@ -204,7 +204,7 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.deepEqual(a.serverInfo, { name: 'memories', version: '0.2.0' });
     assert.ok(a.serverCapabilities?.tools);
     assert.ok(a.serverCapabilities?.resources);
-    assert.deepEqual(a.names, ['checkpoint_save', 'checkpoint_update', 'extraction_delete', 'extraction_enqueue', 'extraction_inspect', 'extraction_retry', 'register_project', 'session_associate', 'task_briefing', 'task_create', 'task_load']);
+    assert.deepEqual(a.names, ['checkpoint_save', 'checkpoint_update', 'extraction_delete', 'extraction_enqueue', 'extraction_inspect', 'extraction_retry', 'knowledge_inspect', 'knowledge_review', 'knowledge_search', 'refresh_configure', 'refresh_enqueue', 'refresh_inspect', 'refresh_retry', 'register_project', 'session_associate', 'task_briefing', 'task_create', 'task_load']);
     assert.equal(a.identity.coreId, b.identity.coreId);
     assert.equal(a.identity.pid, b.identity.pid);
     assert.equal(a.identity.pid, cliBody.coreIdentity.pid);
