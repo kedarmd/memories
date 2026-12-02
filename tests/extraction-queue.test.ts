@@ -149,7 +149,7 @@ test('consent revocation makes an active attempt uncertain and blocks its later 
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('orphan recovery drains a process group after its leader exits', { skip: process.platform !== 'linux' }, async () => {
+test('orphan recovery drains a process group while its persisted leader identity still matches', { skip: process.platform !== 'linux' }, async () => {
   const { root, store } = setup();
   const pidFile = join(root, 'orphan-child.pid');
   let leaderPid = 0; let childPid = 0; let identity: string | null = null;
@@ -160,7 +160,8 @@ test('orphan recovery drains a process group after its leader exits', { skip: pr
       const child = spawn(process.execPath, ['--input-type=module', '-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], {stdio:'ignore'});
       child.unref();
       writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-      setTimeout(()=>process.exit(0), 300);
+      process.on('SIGTERM',()=>{});
+      setTimeout(()=>process.exit(0), 10_000);
     `], { detached: true, stdio: 'ignore' });
     leaderPid = leader.pid!;
     identity = linuxProcessIdentity(leaderPid);
@@ -168,18 +169,48 @@ test('orphan recovery drains a process group after its leader exits', { skip: pr
     const deadline = Date.now() + 3_000;
     while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
     childPid = Number(readFileSync(pidFile, 'utf8'));
-    await new Promise<void>((resolve) => leader.once('close', () => resolve()));
     const alive = (pid: number) => {
       try { process.kill(pid, 0); const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[0] !== 'Z'; }
       catch { return false; }
     };
-    assert.equal(alive(childPid), true, 'fixture leaves a descendant after its group leader exits');
+    assert.equal(alive(childPid), true, 'fixture has a live descendant in the owned process group');
     store.terminateOrphanRunner(leaderPid, identity);
     const cleanupDeadline = Date.now() + 3_000;
     while (alive(childPid) && Date.now() < cleanupDeadline) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(alive(childPid), false, 'recovery kills the surviving group member and confirms cleanup');
   } finally {
     if (leaderPid > 1) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* group already exited */ } }
+    store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('orphan recovery refuses to signal surviving members after the persisted leader exits', { skip: process.platform !== 'linux' }, async () => {
+  const { root, store } = setup();
+  const pidFile = join(root, 'orphan-child.pid');
+  let leaderPid = 0; let childPid = 0; let identity: string | null = null;
+  try {
+    const leader = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      const child = spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(`import { writeFileSync } from 'node:fs'; process.on('SIGTERM',()=>{}); setInterval(()=>{},1000); writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`)}], { stdio: 'ignore' });
+      setTimeout(()=>process.exit(0), 300);
+    `], { detached: true, stdio: 'ignore' });
+    leaderPid = leader.pid!;
+    const leaderClosed = new Promise<void>((resolve) => leader.once('close', () => resolve()));
+    identity = linuxProcessIdentity(leaderPid);
+    assert.ok(identity, 'persist a boot-scoped start identity while the group leader exists');
+    const deadline = Date.now() + 3_000;
+    while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    childPid = Number(readFileSync(pidFile, 'utf8'));
+    await leaderClosed;
+    assert.equal(linuxProcessGroupMembers(leaderPid).includes(leaderPid), false, 'fixture leader has exited');
+    assert.ok(linuxProcessGroupMembers(leaderPid).includes(childPid), 'fixture leaves a surviving group member');
+
+    assert.throws(() => store.terminateOrphanRunner(leaderPid, identity), /ownership of leaderless executor process group/);
+    assert.ok(linuxProcessGroupMembers(leaderPid).includes(childPid), 'ambiguous group member remains untouched');
+  } finally {
+    if (leaderPid > 1) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* group already exited */ } }
+    if (childPid > 1) { try { process.kill(childPid, 'SIGKILL'); } catch { /* child already exited */ } }
     store.close(); rmSync(root, { recursive: true, force: true });
   }
 });
@@ -200,7 +231,7 @@ test('orphan recovery refuses a reused live process-group ID and a different boo
     assert.throws(() => store.terminateOrphanRunner(pid, `${bootId}:${startTime === '1' ? '2' : '1'}`), /identity was reused/);
     assert.equal(linuxProcessGroupMembers(pid).includes(pid), true, 'a reused PID leader remains untouched');
 
-    assert.throws(() => store.terminateOrphanRunner(pid, `00000000-0000-0000-0000-000000000000:${startTime}`), /boot identity changed/);
+    assert.doesNotThrow(() => store.terminateOrphanRunner(pid, `00000000-0000-0000-0000-000000000000:${startTime}`));
     assert.equal(linuxProcessGroupMembers(pid).includes(pid), true, 'a group from a different boot identity remains untouched');
   } finally {
     if (pid > 1) { try { process.kill(-pid, 'SIGKILL'); } catch { /* group already exited */ } }

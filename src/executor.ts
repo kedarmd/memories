@@ -374,6 +374,12 @@ export async function runExecutorRunner(args: string[]): Promise<boolean> {
   if (args[0] !== 'executor-runner') return false;
   const [dataRoot, jobId, attemptId, projectId, taskId, checkpointId] = args.slice(1);
   if (!dataRoot || !jobId || !attemptId || !projectId || !taskId || !checkpointId) throw new Error('Executor runner requires scoped job, attempt, and checkpoint identity');
+  process.once('SIGTERM', () => {
+    interrupted = true;
+    signalDescendants('SIGTERM');
+    const escalation = setTimeout(() => signalDescendants('SIGKILL'), 500);
+    escalation.unref();
+  });
   const bootstrapStore = new MemoriesStore(dataRoot);
   try {
     await waitForRunnerPersistence(bootstrapStore, attemptId);

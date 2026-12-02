@@ -149,15 +149,19 @@ function redactDiagnostic(value: string): string {
 }
 
 export function linuxProcessGroupMembers(processGroupId: number): number[] {
-  try {
-    return readdirSync('/proc').filter((entry) => /^\d+$/.test(entry)).flatMap((entry) => {
-      try {
-        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
-        const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
-        return Number(fields[2]) === processGroupId ? [Number(entry)] : [];
-      } catch { return []; }
-    });
-  } catch { return []; }
+  return readdirSync('/proc').filter((entry) => /^\d+$/.test(entry)).flatMap((entry) => {
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+      if (fields[0] === 'Z' || fields[0] === 'X') return [];
+      const memberGroupId = Number(fields[2]);
+      if (!Number.isInteger(memberGroupId)) throw new Error(`Could not inspect process group for PID ${entry}`);
+      return memberGroupId === processGroupId ? [Number(entry)] : [];
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+      throw error;
+    }
+  });
 }
 
 function terminateProcessGroup(pid: number, expectedIdentity: string): void {
@@ -170,18 +174,21 @@ function terminateProcessGroup(pid: number, expectedIdentity: string): void {
     throw new Error('Persisted executor identity lacks a Linux boot ID; refusing process-group recovery');
   }
   const currentBootId = linuxBootId();
-  if (!currentBootId || currentBootId !== expectedBootId) {
-    if (members.length === 0) return;
-    throw new Error('System boot identity changed while executor group members remain; refusing to signal them');
-  }
+  if (currentBootId && currentBootId !== expectedBootId) return;
   const leader = linuxProcessStat(pid);
+  if (!currentBootId && (members.length > 0 || leader)) throw new Error('Cannot establish Linux boot identity; refusing process-group recovery');
   if (leader && (leader.startTime !== expectedStartTime || leader.processGroupId !== pid)) {
     if (members.length === 0) return;
     throw new Error('Executor PID identity was reused or moved to another group; refusing to signal the mismatched process group');
   }
   if (!leader && members.length === 0) return;
-  // On the same boot, a missing leader with surviving members is the original group:
-  // Linux cannot reuse its PGID until that group is empty.
+  if (!leader) throw new Error('Cannot establish ownership of leaderless executor process group; inspect remaining processes and restart Memories after they exit');
+  const identityMatches = () => {
+    const bootId = linuxBootId();
+    if (bootId !== expectedBootId) return false;
+    const currentLeader = linuxProcessStat(pid);
+    return Boolean(currentLeader && currentLeader.startTime === expectedStartTime && currentLeader.processGroupId === pid);
+  };
   const send = (signal: NodeJS.Signals) => { try { kill(-pid, signal); } catch (error) { if (!(error instanceof Error) || !('code' in error) || error.code !== 'ESRCH') throw error; } };
   const waitEmpty = (timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
@@ -193,6 +200,7 @@ function terminateProcessGroup(pid: number, expectedIdentity: string): void {
   };
   send('SIGTERM');
   if (waitEmpty(1_000)) return;
+  if (!identityMatches()) throw new Error('Executor process-group ownership became ambiguous after SIGTERM; refusing SIGKILL escalation');
   send('SIGKILL');
   if (!waitEmpty(2_000)) throw new Error('Could not confirm executor process-group cleanup; refusing to accept another worker');
 }
