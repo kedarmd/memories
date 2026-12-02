@@ -27,7 +27,6 @@ function fixture(t: TestContext) {
     HOME: home,
     CODEX_HOME: codex,
     XDG_CONFIG_HOME: config,
-    MEMORIES_DATA_DIR: data,
   };
 
   function write(path: string, content: string, mode = 0o600) {
@@ -37,13 +36,14 @@ function fixture(t: TestContext) {
   }
 
   // Install from a relocatable checkout with paths containing spaces and apostrophes.
-  for (const asset of ['src/install.ts', 'bin/memories']) {
+  for (const asset of ['src/install.ts', 'bin/memories', ...['cli.ts', 'mcp.ts', 'shared-core.ts', 'storage.ts', 'schema.ts', 'runtime-limits.ts', 'cli-input.ts', 'capture.ts', 'executor.ts', 'extraction.ts', 'retrieval-f4.ts', 'continuation.ts', 'line-framing.ts'].map(name => 'src/' + name)]) {
     const source = resolve(import.meta.dirname, '..', asset);
     const destination = join(installRoot, asset);
     mkdirSync(dirname(destination), { recursive: true });
     copyFileSync(source, destination);
   }
   for (const name of skills) write(join(installRoot, 'skills', name, 'SKILL.md'), name);
+  symlinkSync(resolve(import.meta.dirname, '../drizzle'), join(installRoot, 'drizzle'), 'dir');
   write(join(installRoot, 'adapters/opencode-capture.ts'), 'const path = __MEMORIES_CAPTURE_PATH__; const data = __MEMORIES_CAPTURE_DATA_DIR__;');
   symlinkSync(dependencies, join(installRoot, 'node_modules'), 'dir');
   function run(...args: string[]) {
@@ -66,16 +66,17 @@ test('installation previews, preserves user configuration and data, repeats, dis
   write(codexConfig, codexUnrelated, 0o640);
   write(ocConfig, ocUnrelated, 0o640);
   write(db, 'existing database sentinel');
-  const preview = run('install', 'all');
+  const preview = run('install', 'all', '--data-dir', data);
   assert.equal(preview.status, 0, preview.stderr);
   assert.match(preview.stdout, /Preview only/);
   assert.equal(readFileSync(codexConfig, 'utf8'), codexUnrelated);
   assert.equal(readFileSync(ocConfig, 'utf8'), ocUnrelated);
   assert.equal(existsSync(cli), false);
 
-  const applied = run('install', 'all', '--apply');
+  const applied = run('install', 'all', '--data-dir', data, '--apply');
   assert.equal(applied.status, 0, applied.stderr);
   assert.equal(readlinkSync(cli), launcher);
+  assert.equal(JSON.parse(readFileSync(join(home, '.local/bin/memories-install.json'), 'utf8')).dataDir, data);
   assert.equal(statSync(codexConfig).mode & 0o777, 0o640);
   assert.equal(statSync(ocConfig).mode & 0o777, 0o640);
   assert.match(readFileSync(codexConfig, 'utf8'), /\[mcp_servers\.memories\]/);
@@ -87,16 +88,16 @@ test('installation previews, preserves user configuration and data, repeats, dis
   assert.equal(existsSync(join(codex, 'hooks.json')), false);
   assert.equal(existsSync(join(opencode, 'plugins/memories-capture.ts')), false);
 
-  const repeat = run('install', 'all', '--apply');
+  const repeat = run('install', 'all', '--data-dir', data, '--apply');
   assert.equal(repeat.status, 0, repeat.stderr);
   assert.match(repeat.stdout, /Already in the requested state/);
-  const disable = run('disable', 'all', '--apply');
+  const disable = run('disable', 'all', '--data-dir', data, '--apply');
   assert.equal(disable.status, 0, disable.stderr);
   assert.equal(readFileSync(codexConfig, 'utf8'), codexUnrelated);
   assert.equal(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, undefined);
   assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp['my-tool'], { enabled: false });
   assert.equal(existsSync(cli), true);
-  const uninstall = run('uninstall', '--apply');
+  const uninstall = run('uninstall', '--data-dir', data, '--apply');
   assert.equal(uninstall.status, 0, uninstall.stderr);
   assert.equal(existsSync(cli), false);
   assert.equal(readFileSync(db, 'utf8'), 'existing database sentinel');
@@ -196,8 +197,8 @@ test('reinstall updates a verified managed skill after checkout content changes'
 });
 
 test('removing managed JSON entries preserves comments adjacent to other entries', t => {
-  const { codex, opencode, run, write } = fixture(t);
-  const result = run('install', 'all', '--capture', '--apply');
+  const { codex, opencode, data, run, write } = fixture(t);
+  const result = run('install', 'all', '--capture', '--data-dir', data, '--apply');
   assert.equal(result.status, 0, result.stderr);
 
   const ocConfig = join(opencode, 'opencode.json');
@@ -215,7 +216,7 @@ test('removing managed JSON entries preserves comments adjacent to other entries
     ${hook} /* Keep final comment */
   ]}}`);
 
-  const disable = run('disable', 'all', '--apply');
+  const disable = run('disable', 'all', '--data-dir', data, '--apply');
   assert.equal(disable.status, 0, disable.stderr);
   const ocAfter = readFileSync(ocConfig, 'utf8');
   const hooksAfter = readFileSync(hooksConfig, 'utf8');
@@ -225,4 +226,55 @@ test('removing managed JSON entries preserves comments adjacent to other entries
   assert.match(hooksAfter, /Keep final comment/);
   assert.deepEqual(parse(ocAfter), { mcp: { other: { enabled: false } } });
   assert.deepEqual(parse(hooksAfter), { hooks: { Stop: [otherHook] } });
+});
+
+test('pre-existing exact integrations remain user-owned and non-default root reaches installed commands', t => {
+  const { home, codex, opencode, data, launcher, installRoot, write } = fixture(t);
+  const run = (...args: string[]) => spawnSync(launcher, args, {
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, 'xdg') },
+    encoding: 'utf8',
+  });
+  const cli = join(home, '.local/bin/memories');
+  const codexConfig = join(codex, 'config.toml');
+  const ocConfig = join(opencode, 'opencode.json');
+  const hooks = join(codex, 'hooks.json');
+  const mcpEntry = { type: 'local', command: [launcher, 'mcp', '--data-dir', data], enabled: true };
+  const hookCommand = ['node', '--experimental-strip-types', join(installRoot, 'src/capture.ts'), 'codex-stop', data]
+    .map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
+  const hookEntry = { hooks: [{ type: 'command', command: hookCommand, timeout: 30 }] };
+
+  write(ocConfig, JSON.stringify({ mcp: { memories: mcpEntry } }));
+  write(codexConfig, '# Existing config\n');
+  write(hooks, JSON.stringify({ hooks: { Stop: [hookEntry] } }));
+  write(cli, '#!/bin/sh\nexit 0\n', 0o755);
+
+  const conflict = run('install', 'all', '--capture', '--data-dir', data, '--apply');
+  assert.equal(conflict.status, 1, 'conflicting launcher must be preserved without adoption');
+  assert.match(conflict.stderr, /Conflicting/);
+
+  rmSync(cli);
+  const install = run('install', 'all', '--capture', '--data-dir', data, '--apply');
+  assert.equal(install.status, 0, install.stderr);
+  assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
+  assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
+
+  const project = { id: 'custom-root-project', name: 'Custom root test' };
+  const registered = spawnSync(cli, ['register-project'], {
+    input: JSON.stringify(project),
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, 'xdg') },
+    encoding: 'utf8',
+  });
+  assert.equal(registered.status, 0, registered.stderr);
+  assert.ok(existsSync(join(data, 'memories.sqlite')));
+  assert.equal(existsSync(join(home, '.local/share/memories/memories.sqlite')), false);
+
+  const disable = run('disable', 'all', '--capture', '--apply');
+  assert.equal(disable.status, 0, disable.stderr);
+  assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
+  assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
+  const uninstall = run('uninstall', '--data-dir', data, '--apply');
+  assert.equal(uninstall.status, 0, uninstall.stderr);
+  assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
+  assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
+  assert.ok(existsSync(join(data, 'memories.sqlite')));
 });
