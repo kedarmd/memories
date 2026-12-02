@@ -16,8 +16,9 @@ const workspace = z.string().min(1).max(2_000).refine((value) => isAbsolute(valu
 const draftInput = updateCheckpointInput.omit({ dedupeKey: true }).extend({
   ...identity.shape, workspace, approved: z.literal(true),
 });
-const codexEnd = z.object({
-  hook_event_name: z.literal('SessionEnd'), session_id: identity.shape.sessionId, cwd: workspace,
+const codexStop = z.object({
+  hook_event_name: z.literal('Stop'), session_id: identity.shape.sessionId, cwd: workspace,
+  stop_hook_active: z.boolean(),
 });
 const openCodeSuccess = z.object({
   type: z.literal('session.execution.succeeded'), sessionId: identity.shape.sessionId, workspace,
@@ -128,10 +129,11 @@ export async function runCapture(command: string, dataDir: string, input: unknow
       catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
       return { status: 'discarded' };
     }
-    case 'codex-end': {
+    case 'codex-stop': {
       if (process.env.CODEX_THREAD_SOURCE === 'memories-extraction') return { status: 'skipped', reason: 'extraction-session' };
-      const event = codexEnd.safeParse(input);
+      const event = codexStop.safeParse(input);
       if (!event.success) return { status: 'skipped', reason: 'unsupported-event' };
+      if (event.data.stop_hook_active) return { status: 'skipped', reason: 'continued-stop-hook' };
       return await deliver(dataDir, { sessionAgent: 'codex', sessionId: event.data.session_id, workspace: event.data.cwd });
     }
     case 'opencode-success': {
@@ -139,14 +141,20 @@ export async function runCapture(command: string, dataDir: string, input: unknow
       if (!event.success) return { status: 'skipped', reason: 'unsupported-event' };
       return await deliver(dataDir, { sessionAgent: 'opencode', sessionId: event.data.sessionId, workspace: event.data.workspace });
     }
-    default: throw new Error('Usage: capture.ts <stage|discard|codex-end|opencode-success> [data-dir] < input.json');
+    default: throw new Error('Usage: capture.ts <stage|discard|codex-stop|opencode-success> [data-dir] < input.json');
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    const result = await runCapture(process.argv[2] ?? '', process.argv[3] ?? defaultDataRoot(), await readStructuredInput(undefined, process.stdin));
-    process.stdout.write(JSON.stringify(result) + '\n');
+    const command = process.argv[2] ?? '';
+    const result = await runCapture(command, process.argv[3] ?? defaultDataRoot(), await readStructuredInput(undefined, process.stdin));
+    const output = command === 'codex-stop'
+      ? result.status === 'saved' && 'checkpointId' in result
+        ? { systemMessage: `Memories checkpoint ${result.checkpointId} saved with partial coverage.` }
+        : {}
+      : result;
+    process.stdout.write(JSON.stringify(output) + '\n');
   } catch {
     const delivery = process.argv[2] === 'codex-end' || process.argv[2] === 'opencode-success';
     const reason = delivery
