@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
 import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import type { RefreshRunner } from './knowledge-store.ts';
 import { runExecutorRunner } from './executor.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
@@ -263,8 +264,8 @@ async function runCore(root: string): Promise<void> {
         let preferRefresh: boolean = true;
         while (!closing) {
           let claimed: ReturnType<MemoriesStore['claimExtraction']> = preferRefresh ? null : store.claimExtraction();
-          const refreshed = !claimed && store.knowledge.queued() && await store.knowledge.runNext();
-          const refresh = typeof refreshed === 'object' ? refreshed : null;
+          const refreshed: boolean | RefreshRunner = !claimed && store.knowledge.queued() && await store.knowledge.runNext();
+          const refresh: RefreshRunner | null = typeof refreshed === 'object' ? refreshed : null;
           if (!refresh && !claimed && !closing) claimed = store.claimExtraction();
           if (!refresh && !claimed) {
             if (refreshed && !closing) continue;
