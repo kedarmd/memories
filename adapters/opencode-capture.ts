@@ -14,7 +14,10 @@ export default Plugin.define({
         types: ['session.execution.succeeded'],
       })) {
         if (event.type !== 'session.execution.succeeded' || typeof event.data.sessionID !== 'string') continue;
-        const workspace = event.location?.directory;
+        const sessionId = event.data.sessionID;
+        const workspace = event.location?.directory ?? await ctx.session.get({ sessionID: sessionId })
+          .then((session) => session.location?.directory)
+          .catch(() => undefined);
         if (typeof workspace !== 'string') continue;
         await new Promise<void>((resolve) => {
           const child = spawn('node', ['--experimental-strip-types', capturePath, 'opencode-success', dataDir], {
@@ -30,7 +33,7 @@ export default Plugin.define({
             resolve();
           });
           child.stdin.end(JSON.stringify({
-            type: event.type, sessionId: event.data.sessionID, workspace,
+            type: event.type, sessionId, workspace,
           }));
         });
       }
