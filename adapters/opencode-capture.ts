@@ -21,7 +21,7 @@ export default Plugin.define({
         if (typeof workspace !== 'string') continue;
         await new Promise<void>((resolve) => {
           const child = spawn('node', ['--experimental-strip-types', capturePath, 'opencode-success', dataDir], {
-            stdio: ['pipe', 'ignore', 'inherit'], timeout: 10_000,
+            stdio: ['pipe', 'ignore', 'inherit'], timeout: 30_000,
           });
           child.stdin.on('error', () => {});
           child.once('error', () => {

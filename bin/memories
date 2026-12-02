@@ -4,6 +4,20 @@ script_path=$(readlink -f -- "$0")
 repo_dir=$(dirname -- "$(dirname -- "$script_path")")
 case "${1-}" in
   install|disable|uninstall) exec node --experimental-strip-types "$repo_dir/src/install.ts" "$@" ;;
+  capture-stage|capture-discard)
+    action=${1#capture-}
+    shift
+    case "$#" in
+      0) exec node --experimental-strip-types "$repo_dir/src/capture.ts" "$action" ;;
+      2)
+        if [ "$1" = '--data-dir' ] && [ -n "$2" ]; then
+          exec node --experimental-strip-types "$repo_dir/src/capture.ts" "$action" "$2"
+        fi
+        ;;
+    esac
+    printf 'Usage: memories capture-%s [--data-dir DIR] < input.json\n' "$action" >&2
+    exit 2
+    ;;
   mcp) shift; exec node --experimental-strip-types "$repo_dir/src/mcp.ts" "$@" ;;
   *) exec node --experimental-strip-types "$repo_dir/src/cli.ts" "$@" ;;
 esac

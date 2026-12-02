@@ -10,6 +10,11 @@ const help = `Memories CLI — explicitly scoped operations through a shared loc
 Usage:
   memories <command> [--input <file|->] [--data-dir <directory>]
 
+Setup through bin/memories:
+  install|disable|uninstall --help   Preview and apply local harness setup
+  capture-stage [--data-dir DIR]   Stage an explicitly approved lifecycle draft on stdin
+  capture-discard [--data-dir DIR] Discard a staged draft by session identity on stdin
+
 Commands:
   register-project   Register or reuse a project
   task-create        Create or reuse a task by project and objective

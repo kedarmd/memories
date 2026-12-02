@@ -207,14 +207,14 @@ function installer(args: string[]): void {
     const path = join(codex, 'hooks.json');
     const original = file(path);
     const content = original ?? '{}\n';
-    const keys = ['hooks', 'SessionEnd'];
+    const keys = ['hooks', 'Stop'];
     const hooks = objectAt(content, path, ['hooks']);
     if (hooks !== undefined && !objectSchema.safeParse(hooks).success) throw new Error(`Invalid hooks object: ${path}`);
     const existing = objectAt(content, path, keys);
-    if (existing !== undefined && !Array.isArray(existing)) throw new Error(`Invalid SessionEnd hooks: ${path}`);
+    if (existing !== undefined && !Array.isArray(existing)) throw new Error(`Invalid Stop hooks: ${path}`);
     const handler = join(repo, 'src/capture.ts');
-    const command = ['node', '--experimental-strip-types', handler, 'codex-end', data].map(shellWord).join(' ');
-    const item = { hooks: [{ type: 'command', command }] };
+    const command = ['node', '--experimental-strip-types', handler, 'codex-stop', data].map(shellWord).join(' ');
+    const item = { hooks: [{ type: 'command', command, timeout: 30 }] };
     const entries: unknown[] = existing ?? [];
     const matches = entries.flatMap((candidate, index) => isDeepStrictEqual(candidate, item) ? [index] : []);
     if (matches.length > 1 || entries.some(candidate => JSON.stringify(candidate).includes(handler) && !isDeepStrictEqual(candidate, item))) {

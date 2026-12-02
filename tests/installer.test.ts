@@ -114,8 +114,8 @@ test('capture installation and capture-only disable preserve unrelated hooks and
   const applied = run('install', 'all', '--capture', '--apply');
   assert.equal(applied.status, 0, applied.stderr);
   const after = parse(readFileSync(hooks, 'utf8')).hooks;
-  assert.equal(after.SessionEnd.length, 2);
-  assert.match(after.SessionEnd[1].hooks[0].command, /codex-end/);
+  assert.equal(after.Stop.length, 2);
+  assert.match(after.Stop[1].hooks[0].command, /codex-stop/);
   assert.match(readFileSync(plugin, 'utf8'), /\/src\/capture\.ts/);
   assert.doesNotMatch(readFileSync(plugin, 'utf8'), /__MEMORIES_CAPTURE/);
   assert.match(run('install', 'all', '--capture', '--apply').stdout, /Already in the requested state/);
@@ -203,14 +203,14 @@ test('removing managed JSON entries preserves comments adjacent to other entries
   const ocConfig = join(opencode, 'opencode.json');
   const hooksConfig = join(codex, 'hooks.json');
   const mcp = JSON.stringify(parse(readFileSync(ocConfig, 'utf8')).mcp.memories);
-  const hook = JSON.stringify(parse(readFileSync(hooksConfig, 'utf8')).hooks.SessionEnd[0]);
+  const hook = JSON.stringify(parse(readFileSync(hooksConfig, 'utf8')).hooks.Stop[0]);
   const otherHook = { hooks: [{ type: 'command', command: 'other-hook' }] };
   write(ocConfig, `{"mcp": {
     "memories": ${mcp} /* Our comment before separator */,
     // Keep other MCP comment
     "other": {"enabled": false}
   }}`);
-  write(hooksConfig, `{"hooks": {"SessionEnd": [
+  write(hooksConfig, `{"hooks": {"Stop": [
     ${JSON.stringify(otherHook)} /* Keep prior hook comment */,
     ${hook} /* Keep final comment */
   ]}}`);
@@ -224,5 +224,5 @@ test('removing managed JSON entries preserves comments adjacent to other entries
   assert.match(hooksAfter, /Keep prior hook comment/);
   assert.match(hooksAfter, /Keep final comment/);
   assert.deepEqual(parse(ocAfter), { mcp: { other: { enabled: false } } });
-  assert.deepEqual(parse(hooksAfter), { hooks: { SessionEnd: [otherHook] } });
+  assert.deepEqual(parse(hooksAfter), { hooks: { Stop: [otherHook] } });
 });

@@ -156,7 +156,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       : result;
     process.stdout.write(JSON.stringify(output) + '\n');
   } catch {
-    const delivery = process.argv[2] === 'codex-end' || process.argv[2] === 'opencode-success';
+    const delivery = process.argv[2] === 'codex-stop' || process.argv[2] === 'opencode-success';
     const reason = delivery
       ? 'Lifecycle save could not be confirmed. Check the task briefing and use manual save if needed.'
       : 'Capture command failed. Check input, active scope, and access to the private data root.';
