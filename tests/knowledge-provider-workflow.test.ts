@@ -188,8 +188,10 @@ writeFileSync(output,JSON.stringify(proposal));
   }, 'the source-only request reached the fixture without the seeded historical proposal');
   assert.equal(forged.status, 'review-required', JSON.stringify(forged));
   assert.ok(!forged.providerProposal, 'out-of-manifest lines never become a stored proposal');
-  const beforeRevoke = JSON.stringify(await client.call('knowledge-inspect', scope));
-  assert.match(beforeRevoke, new RegExp(first), 'forged output preserves the accepted commit');
+  async function verifiedCommit() {
+    return (await client.call('knowledge-inspect', scope) as { verifiedCommit: string | null }).verifiedCommit;
+  }
+  assert.equal(await verifiedCommit(), first, 'forged output preserves the accepted commit');
 
   await configure(true);
   writeFileSync(behavior, 'semantic');
@@ -198,7 +200,7 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.deepEqual(reconciled.providerProposal?.observations.map(({ proposalId }) => proposalId), [decisionProposalId]);
   assert.match(reconciled.providerProposal?.observations[0]?.explanation ?? '', /may conflict/);
   assert.doesNotMatch(JSON.stringify(reconciled.attempts), /Historically the billing service/);
-  assert.match(JSON.stringify(await client.call('knowledge-inspect', scope)), new RegExp(first));
+  assert.equal(await verifiedCommit(), first);
   assert.match(JSON.stringify(await client.call('task-load', task)), new RegExp(historical.id));
   await client.call('knowledge-review', {
     ...scope, reviewId: reconciled.jobId, resolution: 'dismiss', rationale: 'Keep the decision pending further verification.',
@@ -234,7 +236,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const recovered = await terminal(interrupted);
   assert.equal(recovered.status, 'review-required', JSON.stringify(recovered));
   assert.ok(!recovered.providerProposal, 'core restart never publishes or automatically reruns an interrupted provider attempt');
-  assert.match(JSON.stringify(await client.call('knowledge-inspect', scope)), new RegExp(first));
+  assert.equal(await verifiedCommit(), first);
   await waitFor(async () => {
     try {
       const stat = readFileSync(`/proc/${providerPid}/stat`, 'utf8');
