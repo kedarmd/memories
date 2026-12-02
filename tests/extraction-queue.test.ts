@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import test from 'node:test';
-import { MemoriesStore, redactExtractionText } from '../src/storage.ts';
+import { linuxProcessStartTime, MemoriesStore, redactExtractionText } from '../src/storage.ts';
 import { buildExtractionInput } from '../src/executor.ts';
 
 const project = (id: string, gitRoot: string) => ({ id, name: id, gitRoot });
@@ -34,12 +35,19 @@ function proposal(checkpointId: string) {
   return {
     checkpointId, status: 'proposed-unverified',
     claims: [
-      { kind: 'candidate-claim', text: 'Run A reported AO=19.3.', epistemicStatus: 'reported', sourceReferences: ['src/fixture.ts'] },
-      { kind: 'candidate-claim', text: 'Run B reported AO=18.9.', epistemicStatus: 'reported', sourceReferences: ['src/fixture.ts'] },
-      { kind: 'uncertainty', text: 'The competing values and unvalidated correction remain unresolved.', epistemicStatus: 'pending-validation', sourceReferences: [] },
+      { kind: 'candidate-claim', text: 'Run A reported AO=19.3.', epistemicStatus: 'reported', sourceReferences: ['src/fixture.ts'], uncertainty: 'Checkpoint metadata only.' },
+      { kind: 'candidate-claim', text: 'Run B reported AO=18.9.', epistemicStatus: 'reported', sourceReferences: ['src/fixture.ts'], uncertainty: 'Checkpoint metadata only.' },
+      { kind: 'uncertainty', text: 'The competing values and unvalidated correction remain unresolved.', epistemicStatus: 'pending-validation', sourceReferences: [], uncertainty: 'Not independently validated.' },
     ],
     uncertainties: ['No formula correction or render output has been validated.'],
   };
+}
+
+function authorize(store: MemoriesStore, jobId: string, attemptId: string) {
+  store.setAttemptRunner(attemptId, process.pid, 'synthetic-test-process');
+  store.authorizeAttemptInvocation(jobId, attemptId, store.executorConfiguration()!.consentVersion, [
+    { reference: 'src/fixture.ts', contentIncluded: false, sha256: null, provenance: 'checkpoint-metadata' },
+  ]);
 }
 
 test('default deny, scoped durable enqueue, scoped inspection, and consented proposal status', () => {
@@ -57,6 +65,7 @@ test('default deny, scoped durable enqueue, scoped inspection, and consented pro
     const claimed = store.claimExtraction()!;
     assert.equal(claimed.job.status, 'running');
     assert.equal(claimed.checkpoint.id, a.id);
+    authorize(store, String(first.id), claimed.attemptId);
     store.recordAttemptBytes(claimed.attemptId, 320, 240);
     store.completeExtraction(String(first.id), claimed.attemptId, proposal(a.id));
     const inspected = store.inspectExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(first.id) })!;
@@ -76,21 +85,26 @@ test('default deny, scoped durable enqueue, scoped inspection, and consented pro
 test('idempotency conflicts, unsupported refs, review recovery, and explicit consent-aware retry', () => {
   const { root, store, a } = setup();
   try {
-    store.configureExecutor({ provider: 'codex-cli', model: 'synthetic-model', consentCategories: ['checkpoint-text', 'repository-source-files'], enabled: true });
+    store.configureExecutor({ provider: 'codex-cli', model: 'synthetic-model', consentCategories: ['checkpoint-text', 'source-reference-metadata'], enabled: true });
     const request = { projectId: 'project-a', taskId: 'task-a', checkpointId: a.id, idempotencyKey: 'same-key' };
     const job = store.enqueueExtraction(request);
     assert.throws(() => store.enqueueExtraction({ ...request, idempotencyKey: 'same-key', checkpointId: 'other-checkpoint' }), /Unknown checkpoint/);
     const claim = store.claimExtraction()!;
+    authorize(store, String(job.id), claim.attemptId);
+    assert.throws(() => store.deleteExtractionArtifacts({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) }), /active/);
     assert.throws(() => store.completeExtraction(String(job.id), claim.attemptId, {
-      ...proposal(a.id), claims: [{ kind: 'candidate-claim', text: 'unsupported', epistemicStatus: 'observed', sourceReferences: [] }], uncertainties: [],
-    }), /explicit uncertainty/);
+      ...proposal(a.id), claims: [{ kind: 'candidate-claim', text: 'unsupported', epistemicStatus: 'observed', sourceReferences: [], uncertainty: null }], uncertainties: [],
+    }), /source content included/);
     assert.throws(() => store.completeExtraction(String(job.id), claim.attemptId, {
-      ...proposal(a.id), claims: [{ kind: 'candidate-claim', text: 'fabricated', epistemicStatus: 'observed', sourceReferences: ['src/not-in-checkpoint.ts'] }],
-    }), /Unsupported source reference/);
+      ...proposal(a.id), claims: [{ kind: 'candidate-claim', text: 'fabricated', epistemicStatus: 'observed', sourceReferences: ['src/not-in-checkpoint.ts'], uncertainty: null }],
+    }), /Source reference was not supplied/);
     store.failExtraction(String(job.id), claim.attemptId, 'structured output rejected');
+    assert.throws(() => store.failExtraction(String(job.id), claim.attemptId, 'stale second terminal update'), /Stale extraction attempt/);
+    assert.throws(() => store.completeExtraction(String(job.id), claim.attemptId, proposal(a.id)), /not active/);
     assert.equal(store.inspectExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) })?.status, 'failed');
     assert.equal(store.retryExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) }).status, 'queued');
     const retry = store.claimExtraction()!;
+    authorize(store, String(job.id), retry.attemptId);
     store.recoverExtractionJobs();
     assert.equal(store.inspectExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) })?.status, 'review-required');
     assert.equal((store.inspectExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) })?.attempts as Array<{ status: string }>)[1]?.status, 'review-required');
@@ -102,6 +116,72 @@ test('idempotency conflicts, unsupported refs, review recovery, and explicit con
     assert.throws(() => db.prepare(`UPDATE extraction_jobs SET status='verified' WHERE id=?`).run(job.id), /CHECK constraint failed/);
     db.close();
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('scoped duplicate idempotency is checked before atomic queue capacity enforcement', () => {
+  const { root, store, a } = setup();
+  try {
+    store.configureExecutor({ provider: 'codex-cli', model: 'synthetic-model', consentCategories: ['checkpoint-text'], enabled: true });
+    let first: Record<string, unknown> | undefined;
+    for (let index = 0; index < 100; index++) {
+      const job = store.enqueueExtraction({ projectId: 'project-a', taskId: 'task-a', checkpointId: a.id, idempotencyKey: `capacity-${index}` });
+      if (index === 0) first = job;
+    }
+    assert.deepEqual(store.enqueueExtraction({ projectId: 'project-a', taskId: 'task-a', checkpointId: a.id, idempotencyKey: 'capacity-0' }), first);
+    assert.throws(() => store.enqueueExtraction({ projectId: 'project-a', taskId: 'task-a', checkpointId: a.id, idempotencyKey: 'capacity-overflow' }), /limit of 100/);
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('consent revocation makes an active attempt uncertain and blocks its later proposal commit', () => {
+  const { root, store, a } = setup();
+  try {
+    store.configureExecutor({ provider: 'codex-cli', model: 'synthetic-model', consentCategories: ['checkpoint-text'], enabled: true });
+    const job = store.enqueueExtraction({ projectId: 'project-a', taskId: 'task-a', checkpointId: a.id, idempotencyKey: 'revoke-active' });
+    const attempt = store.claimExtraction()!;
+    store.setAttemptRunner(attempt.attemptId, process.pid, 'synthetic-test-process');
+    const config = store.executorConfiguration()!;
+    store.authorizeAttemptInvocation(String(job.id), attempt.attemptId, config.consentVersion, []);
+    store.disableExecutor();
+    const inspected = store.inspectExtraction({ projectId: 'project-a', taskId: 'task-a', jobId: String(job.id) })!;
+    assert.equal(inspected.status, 'review-required');
+    assert.equal((inspected.attempts as Array<{ status: string }>)[0]?.status, 'review-required');
+    assert.throws(() => store.completeExtraction(String(job.id), attempt.attemptId, proposal(a.id)), /not active/);
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('orphan recovery drains a process group after its leader exits', { skip: process.platform !== 'linux' }, async () => {
+  const { root, store } = setup();
+  const pidFile = join(root, 'orphan-child.pid');
+  let leaderPid = 0; let childPid = 0; let startTime: string | null = null;
+  try {
+    const leader = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      const child = spawn(process.execPath, ['--input-type=module', '-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], {stdio:'ignore'});
+      child.unref();
+      writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+      setTimeout(()=>process.exit(0), 300);
+    `], { detached: true, stdio: 'ignore' });
+    leaderPid = leader.pid!;
+    startTime = linuxProcessStartTime(leaderPid);
+    assert.ok(startTime, 'persist a start identity while the group leader exists');
+    const deadline = Date.now() + 3_000;
+    while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    childPid = Number(readFileSync(pidFile, 'utf8'));
+    await new Promise<void>((resolve) => leader.once('close', () => resolve()));
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[0] !== 'Z'; }
+      catch { return false; }
+    };
+    assert.equal(alive(childPid), true, 'fixture leaves a descendant after its group leader exits');
+    store.terminateOrphanRunner(leaderPid, startTime);
+    const cleanupDeadline = Date.now() + 3_000;
+    while (alive(childPid) && Date.now() < cleanupDeadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(alive(childPid), false, 'recovery kills the surviving group member and confirms cleanup');
+  } finally {
+    if (leaderPid > 1) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* group already exited */ } }
+    store.close(); rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('redaction removes common credentials before extraction input construction', () => {
