@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import test from 'node:test';
-import { linuxProcessStartTime, MemoriesStore, redactExtractionText } from '../src/storage.ts';
+import { linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, redactExtractionText } from '../src/storage.ts';
 import { buildExtractionInput } from '../src/executor.ts';
 
 const project = (id: string, gitRoot: string) => ({ id, name: id, gitRoot });
@@ -152,7 +152,7 @@ test('consent revocation makes an active attempt uncertain and blocks its later 
 test('orphan recovery drains a process group after its leader exits', { skip: process.platform !== 'linux' }, async () => {
   const { root, store } = setup();
   const pidFile = join(root, 'orphan-child.pid');
-  let leaderPid = 0; let childPid = 0; let startTime: string | null = null;
+  let leaderPid = 0; let childPid = 0; let identity: string | null = null;
   try {
     const leader = spawn(process.execPath, ['--input-type=module', '-e', `
       import { spawn } from 'node:child_process';
@@ -163,8 +163,8 @@ test('orphan recovery drains a process group after its leader exits', { skip: pr
       setTimeout(()=>process.exit(0), 300);
     `], { detached: true, stdio: 'ignore' });
     leaderPid = leader.pid!;
-    startTime = linuxProcessStartTime(leaderPid);
-    assert.ok(startTime, 'persist a start identity while the group leader exists');
+    identity = linuxProcessIdentity(leaderPid);
+    assert.ok(identity, 'persist a boot-scoped start identity while the group leader exists');
     const deadline = Date.now() + 3_000;
     while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
     childPid = Number(readFileSync(pidFile, 'utf8'));
@@ -174,12 +174,36 @@ test('orphan recovery drains a process group after its leader exits', { skip: pr
       catch { return false; }
     };
     assert.equal(alive(childPid), true, 'fixture leaves a descendant after its group leader exits');
-    store.terminateOrphanRunner(leaderPid, startTime);
+    store.terminateOrphanRunner(leaderPid, identity);
     const cleanupDeadline = Date.now() + 3_000;
     while (alive(childPid) && Date.now() < cleanupDeadline) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(alive(childPid), false, 'recovery kills the surviving group member and confirms cleanup');
   } finally {
     if (leaderPid > 1) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* group already exited */ } }
+    store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('orphan recovery refuses a reused live process-group ID and a different boot', { skip: process.platform !== 'linux' }, async () => {
+  const { root, store } = setup();
+  let pid = 0;
+  try {
+    const processGroupLeader = spawn(process.execPath, ['--input-type=module', '-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], { detached: true, stdio: 'ignore' });
+    pid = processGroupLeader.pid!;
+    const liveIdentity = linuxProcessIdentity(pid);
+    assert.ok(liveIdentity);
+    assert.ok(linuxProcessGroupMembers(pid).includes(pid), 'fixture is a live process-group leader');
+    const separator = liveIdentity.lastIndexOf(':');
+    const bootId = liveIdentity.slice(0, separator);
+    const startTime = liveIdentity.slice(separator + 1);
+
+    assert.throws(() => store.terminateOrphanRunner(pid, `${bootId}:${startTime === '1' ? '2' : '1'}`), /identity was reused/);
+    assert.equal(linuxProcessGroupMembers(pid).includes(pid), true, 'a reused PID leader remains untouched');
+
+    assert.throws(() => store.terminateOrphanRunner(pid, `00000000-0000-0000-0000-000000000000:${startTime}`), /boot identity changed/);
+    assert.equal(linuxProcessGroupMembers(pid).includes(pid), true, 'a group from a different boot identity remains untouched');
+  } finally {
+    if (pid > 1) { try { process.kill(-pid, 'SIGKILL'); } catch { /* group already exited */ } }
     store.close(); rmSync(root, { recursive: true, force: true });
   }
 });

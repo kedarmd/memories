@@ -160,13 +160,28 @@ export function linuxProcessGroupMembers(processGroupId: number): number[] {
   } catch { return []; }
 }
 
-function terminateProcessGroup(pid: number, expectedStartTime: string): void {
+function terminateProcessGroup(pid: number, expectedIdentity: string): void {
   const members = linuxProcessGroupMembers(pid);
-  if (linuxProcessStartTime(pid) !== expectedStartTime && members.length === 0) {
-    return;
+  const separator = expectedIdentity.lastIndexOf(':');
+  const expectedBootId = expectedIdentity.slice(0, separator);
+  const expectedStartTime = expectedIdentity.slice(separator + 1);
+  if (separator < 0 || !expectedBootId || !/^\d+$/.test(expectedStartTime)) {
+    if (members.length === 0) return;
+    throw new Error('Persisted executor identity lacks a Linux boot ID; refusing process-group recovery');
   }
-  // A surviving member keeps this process-group ID allocated even when its leader exited.
-  // With no members, a mismatched leader identity is a reused ID and must never be signalled.
+  const currentBootId = linuxBootId();
+  if (!currentBootId || currentBootId !== expectedBootId) {
+    if (members.length === 0) return;
+    throw new Error('System boot identity changed while executor group members remain; refusing to signal them');
+  }
+  const leader = linuxProcessStat(pid);
+  if (leader && (leader.startTime !== expectedStartTime || leader.processGroupId !== pid)) {
+    if (members.length === 0) return;
+    throw new Error('Executor PID identity was reused or moved to another group; refusing to signal the mismatched process group');
+  }
+  if (!leader && members.length === 0) return;
+  // On the same boot, a missing leader with surviving members is the original group:
+  // Linux cannot reuse its PGID until that group is empty.
   const send = (signal: NodeJS.Signals) => { try { kill(-pid, signal); } catch (error) { if (!(error instanceof Error) || !('code' in error) || error.code !== 'ESRCH') throw error; } };
   const waitEmpty = (timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
@@ -183,12 +198,30 @@ function terminateProcessGroup(pid: number, expectedStartTime: string): void {
 }
 
 export function linuxProcessStartTime(pid: number): string | null {
+  return linuxProcessStat(pid)?.startTime ?? null;
+}
+
+function linuxProcessStat(pid: number): { startTime: string; processGroupId: number } | null {
   if (process.platform !== 'linux') return null;
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fieldsAfterCommand = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
-    return fieldsAfterCommand[19] ?? null;
+    const processGroupId = Number(fieldsAfterCommand[2]);
+    const startTime = fieldsAfterCommand[19];
+    return Number.isInteger(processGroupId) && startTime ? { processGroupId, startTime } : null;
   } catch { return null; }
+}
+
+function linuxBootId(): string | null {
+  if (process.platform !== 'linux') return null;
+  try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; }
+  catch { return null; }
+}
+
+export function linuxProcessIdentity(pid: number): string | null {
+  const bootId = linuxBootId();
+  const processStat = linuxProcessStat(pid);
+  return bootId && processStat ? `${bootId}:${processStat.startTime}` : null;
 }
 
 function removeExtractionTree(path: string): void {

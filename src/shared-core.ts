@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessStartTime, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
 import { runExecutorRunner } from './executor.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
@@ -263,7 +263,7 @@ async function runCore(root: string): Promise<void> {
           }
           activeRunner = child;
           const runnerPid = child.pid;
-          const runnerStartTime = runnerPid ? linuxProcessStartTime(runnerPid) : null;
+          const runnerStartTime = runnerPid ? linuxProcessIdentity(runnerPid) : null;
           activeRunnerStartTime = runnerStartTime;
           const runnerClosed = new Promise<void>((resolvePromise) => {
             child.once('error', () => resolvePromise());
@@ -306,14 +306,14 @@ async function runCore(root: string): Promise<void> {
           const startTime = activeRunnerStartTime;
           try {
             if (!startTime) throw new Error('Runner identity is unavailable');
-            if (linuxProcessStartTime(pid) === startTime) {
+            if (linuxProcessIdentity(pid) === startTime) {
               try { process.kill(-pid, 'SIGTERM'); } catch { /* Runner group already exited. */ }
               const drained = await waitForProcessGroupExit(pid, 1_000);
               if (!drained) {
                 try { process.kill(-pid, 'SIGKILL'); } catch { /* Runner group already exited. */ }
                 if (!(await waitForProcessGroupExit(pid, 2_000))) throw new Error('Executor process group did not terminate');
               }
-            } else if (linuxProcessGroupMembers(pid).length > 0) throw new Error('Executor process-group identity changed while descendants remain');
+            } else store.terminateOrphanRunner(pid, startTime);
             activeRunner = undefined; activeRunnerStartTime = null;
           } catch { workerUnsafe = true; }
         }
@@ -329,11 +329,11 @@ async function runCore(root: string): Promise<void> {
     if (!activeRunner?.pid) return;
     const pid = activeRunner.pid;
     const startTime = activeRunnerStartTime;
-    if (!startTime || linuxProcessStartTime(pid) !== startTime) {
-      if (linuxProcessGroupMembers(pid).length > 0) { workerUnsafe = true; throw new Error('Active executor identity changed; refusing consent revocation without confirmed cleanup'); }
-      return;
-    }
-    try { process.kill(-pid, 'SIGTERM'); } catch { /* Runner group already exited. */ }
+    if (!startTime) { workerUnsafe = true; throw new Error('Active executor identity is unavailable; refusing consent revocation without confirmed cleanup'); }
+    try {
+      if (linuxProcessIdentity(pid) !== startTime) store.terminateOrphanRunner(pid, startTime);
+      else process.kill(-pid, 'SIGTERM');
+    } catch (error) { workerUnsafe = true; throw error; }
     if (!(await waitForProcessGroupExit(pid, 1_000))) {
       try { process.kill(-pid, 'SIGKILL'); } catch { /* Runner group already exited. */ }
       if (!(await waitForProcessGroupExit(pid, 2_000))) {
