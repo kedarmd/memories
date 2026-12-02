@@ -122,7 +122,14 @@ for attempt in $(seq 1 30); do
   fi
   sleep 1
 done
-opencode mcp list --server "$OC_URL"
+for attempt in $(seq 1 30); do
+  status=$(opencode mcp list --server "$OC_URL")
+  printf '%s\n' "$status"
+  if printf '%s\n' "$status" | rg -q 'memories\s+connected'; then
+    break
+  fi
+  sleep 1
+done
 ```
 
 Proceed once the list shows `memories connected`. Use a fresh session on that same server after the intended provider is available.
