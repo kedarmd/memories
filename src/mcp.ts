@@ -7,13 +7,15 @@ import { SharedCoreClient, runCoreMode } from './shared-core.ts';
 import { associateSessionInput, createTaskInput, defaultDataRoot, enqueueExtractionInput, inspectExtractionInput, loadTaskBriefingInput, loadTaskInput, registerProjectInput, retryExtractionInput, saveCheckpointInput, updateCheckpointInput } from './storage.ts';
 import { MAX_MCP_FRAME_BYTES } from './runtime-limits.ts';
 
+import { configurePrimary, projectScope, refreshScope, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
+
 const dataDirIndex = process.argv.indexOf('--data-dir');
 const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDataRoot() : defaultDataRoot();
 
 const core = new SharedCoreClient(dataRoot);
 const server = new McpServer({ name: 'memories', version: '0.2.0' }, { maxToolInputElements: 2_000 });
 
-function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete'): void {
+function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review'): void {
   server.registerTool(name, { description, inputSchema: schema }, async (input, extra) => {
     try {
       const result = await core.call(operation, schema.parse(input), extra.signal);
@@ -38,6 +40,13 @@ addTool('extraction_enqueue', 'Queue extraction for one explicitly selected save
 addTool('extraction_inspect', 'Inspect a job, attempts, and any proposed-unverified proposal within its exact project/task scope.', inspectExtractionInput, 'extraction-inspect');
 addTool('extraction_retry', 'Explicitly retry one failed or review-required extraction job after checking current consent.', retryExtractionInput, 'extraction-retry');
 addTool('extraction_delete', 'Delete stored extraction proposal content while retaining the saved checkpoint and job audit status.', inspectExtractionInput, 'extraction-delete');
+addTool('refresh_configure', 'Explicitly select a local primary branch.', configurePrimary, 'refresh-configure');
+addTool('refresh_enqueue', 'Pin and queue explicit local Git refresh.', projectScope, 'refresh-enqueue');
+addTool('refresh_inspect', 'Inspect scoped refresh status and evidence.', refreshScope, 'refresh-inspect');
+addTool('refresh_retry', 'Explicitly retry a failed refresh.', refreshScope, 'refresh-retry');
+addTool('knowledge_inspect', 'Inspect scoped current sections and reviews.', knowledgeInspect, 'knowledge-inspect');
+addTool('knowledge_search', 'Search current project knowledge and optional task continuity.', knowledgeSearch, 'knowledge-search');
+addTool('knowledge_review', 'Resolve a scoped refresh review with an explicit rationale.', resolveKnowledgeReview, 'knowledge-review');
 server.resource('runtime-identity', 'memories://runtime/identity', async (uri) => ({
   contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(core.identity) }],
 }));

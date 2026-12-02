@@ -40,6 +40,13 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('extraction-inspect'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('extraction-retry'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('extraction-delete'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-configure'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-enqueue'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-inspect'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-retry'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('knowledge-inspect'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('knowledge-search'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('knowledge-review'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -198,7 +205,7 @@ async function runCore(root: string): Promise<void> {
     if (file) writeFileSync(file, JSON.stringify({ clients: clients.size, pending: [...pendingBySocket.values()].reduce((sum, count) => sum + count, 0), outboundPeers: outboundBySocket.size, activeRequests: activeRequests.size, inflight }), { mode: 0o600 });
   };
   const finalizeStop = () => {
-    if (!closing || !serverClosed || workerActive || activeRunner) return;
+    if (!closing || !serverClosed || inflight || workerActive || activeRunner) return;
     try { unlinkSync(endpoint.socket); } catch { /* stale endpoint recovery handles missing sockets */ }
     try { owner.exec('ROLLBACK'); } catch { /* SQLite releases this lock on process exit too. */ }
     owner.close(); store.close();
@@ -213,7 +220,7 @@ async function runCore(root: string): Promise<void> {
     for (const client of clients) client.destroy();
   };
   const scheduleIdle = () => {
-    if (closing || workerUnsafe || clients.size || inflight || workerActive || store.queuedExtractionExists()) return;
+    if (closing || workerUnsafe || clients.size || inflight || workerActive || (store.queuedExtractionExists() || store.knowledge.queued())) return;
     if (idle) clearTimeout(idle);
     idle = setTimeout(stop, idleMs);
   };
@@ -245,14 +252,19 @@ async function runCore(root: string): Promise<void> {
     });
   });
   const queueExtractionWorker = () => {
-    if (closing || workerUnsafe || workerActive || !store.queuedExtractionExists()) return;
+    if (closing || workerUnsafe || workerActive || !(store.queuedExtractionExists() || store.knowledge.queued())) return;
     workerActive = true;
     if (idle) clearTimeout(idle);
     void (async () => {
       try {
         while (!closing) {
+          const refreshed = store.knowledge.queued() && await store.knowledge.runNext();
+          if (closing) break;
           const claimed = store.claimExtraction();
-          if (!claimed) break;
+          if (!claimed) {
+            if (refreshed) continue;
+            break;
+          }
           let child: ChildProcess;
           try {
             child = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('./cli.ts', import.meta.url)), 'executor-runner', endpoint.root,
@@ -371,8 +383,8 @@ async function runCore(root: string): Promise<void> {
       if (request.op !== 'identity' && Number.isFinite(delay) && delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(delay, 5_000)));
       if (cancelled.delete(id)) throw Object.assign(new Error('Request cancelled before operation commit'), { code: 'cancelled' });
       let revokeActiveExecutor = false;
-      const result = await Effect.runPromise(Effect.try({
-        try: () => {
+      const result = await Effect.runPromise(Effect.tryPromise({
+        try: async () => {
           switch (request.op) {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
             case 'register-project': return store.registerProject(request.input as RegisterProject);
@@ -406,12 +418,19 @@ async function runCore(root: string): Promise<void> {
               return store.retryExtraction(request.input);
             }
             case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
+            case 'refresh-configure': return store.knowledge.configure(request.input);
+            case 'refresh-enqueue': return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id));
+            case 'refresh-inspect': return store.knowledge.inspectJob(request.input);
+            case 'refresh-retry': return store.knowledge.retry(request.input, () => closing || cancelled.has(id));
+            case 'knowledge-inspect': return store.knowledge.inspect(request.input);
+            case 'knowledge-search': return store.knowledge.search(request.input);
+            case 'knowledge-review': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
       if (revokeActiveExecutor) await stopActiveExtractionForConsentChange();
-      if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry') queueExtractionWorker();
+      if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
       if (checkpointWrite && process.env.MEMORIES_TEST_COMMITTED_FILE &&
@@ -431,6 +450,7 @@ async function runCore(root: string): Promise<void> {
       activeRequests.delete(id);
       cancelled.delete(id);
       inflight--;
+      finalizeStop();
       const currentPending = pendingBySocket.get(socket);
       if (currentPending !== undefined) {
         const pendingForSocket = Math.max(0, currentPending - 1);
@@ -451,6 +471,7 @@ async function runCore(root: string): Promise<void> {
     executorLock.exec('BEGIN IMMEDIATE');
     executorLockHeld = true;
     store.recoverExtractionJobs();
+    store.knowledge.recover();
     executorLock.exec('COMMIT');
     executorLockHeld = false;
   } catch (error) {

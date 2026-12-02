@@ -4,6 +4,7 @@ const id = z.string().trim().min(1).max(200);
 export const projectScope = z.object({ projectId: id }).strict();
 export const configurePrimary = projectScope.extend({ branch: z.string().min(1).max(240) });
 export const refreshScope = projectScope.extend({ jobId: id });
+export const knowledgeInspect = projectScope.extend({ sectionId: id.optional() });
 export const knowledgeSearch = projectScope.extend({
   query: z.string().trim().min(1).max(500),
   taskId: id.optional(),

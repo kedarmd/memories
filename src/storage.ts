@@ -1,3 +1,4 @@
+import { KnowledgeStore } from './knowledge-store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { kill } from 'node:process';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -268,12 +269,14 @@ export function ensurePrivateDataRoot(dataRoot: string): string {
 export class MemoriesStore {
   readonly dataRoot: string;
   readonly databasePath: string;
+  readonly knowledge: KnowledgeStore;
   readonly #db: Database.Database;
 
   constructor(dataRoot = defaultDataRoot()) {
     this.dataRoot = ensurePrivateDataRoot(dataRoot);
     this.databasePath = join(this.dataRoot, 'memories.sqlite');
     this.#db = new Database(this.databasePath);
+    this.knowledge = new KnowledgeStore(this.#db);
     try {
       this.#db.pragma('busy_timeout = 10000');
       this.#db.pragma('foreign_keys = ON');

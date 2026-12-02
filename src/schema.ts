@@ -119,3 +119,50 @@ export const executorSettings = sqliteTable('executor_settings', {
   enabled: integer('enabled', { mode: 'boolean' }).notNull(),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const knowledgeProjects = sqliteTable('knowledge_projects', {
+  projectId: text('project_id').primaryKey().notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  branch: text('branch').notNull(),
+  revision: integer('revision').notNull().default(1),
+  verifiedBranch: text('verified_branch'),
+  verifiedCommit: text('verified_commit'),
+  verifiedJob: text('verified_job'),
+});
+
+export const knowledgeSections = sqliteTable('knowledge_sections', {
+  projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  category: text('category').notNull(),
+  markdown: text('markdown').notNull(),
+  citation: text('citation').notNull(),
+}, (table) => [uniqueIndex('knowledge_section_scope').on(table.projectId, table.id)]);
+
+export const refreshJobs = sqliteTable('refresh_jobs', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  branch: text('branch').notNull(),
+  revision: integer('revision').notNull(),
+  commit: text('commit_id'),
+  baseJob: text('base_job'),
+  status: text('status').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  snapshot: text('snapshot'),
+  error: text('error'),
+  createdAt: text('created_at').notNull(),
+}, (table) => [index('refresh_jobs_queue').on(table.status, table.createdAt)]);
+
+export const knowledgeReviews = sqliteTable('knowledge_reviews', {
+  id: text('id').primaryKey().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  reason: text('reason').notNull(),
+  resolution: text('resolution'),
+  rationale: text('rationale'),
+  resolvedAt: text('resolved_at'),
+});
+
+export const knowledgeChanges = sqliteTable('knowledge_changes', {
+  jobId: text('job_id').notNull().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  sectionId: text('section_id').notNull(),
+  previousCitation: text('previous_citation').notNull(),
+  nextCitation: text('next_citation'),
+  rationale: text('rationale').notNull(),
+}, (table) => [uniqueIndex('knowledge_change_scope').on(table.jobId, table.sectionId)]);
