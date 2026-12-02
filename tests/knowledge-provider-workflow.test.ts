@@ -24,7 +24,7 @@ async function waitFor<T>(callback: () => Promise<T | undefined>, description: s
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-test('provider-backed refresh runs through the real shared worker and requires scoped consent and human review', { timeout: 90_000 }, async (t) => {
+test('provider-backed refresh runs through the real shared worker and requires scoped consent and human review', { timeout: 100_000 }, async (t) => {
   if (process.platform !== 'linux') {
     t.skip('The production shared executor is tested on Linux only');
     return;
@@ -60,12 +60,12 @@ if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirty
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
 const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
 const signalPath=${JSON.stringify(received)};
-writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode}));
+writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode, ...(mode==='crash' ? {pid:process.pid} : {})}));
 renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'forged' && input.decisions.length) process.exit(12);
 const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringify(decisionProposalId)});
 if (mode === 'semantic' && (!decision || !decision.text.includes(${JSON.stringify(decisionText)}))) process.exit(13);
-if (mode === 'block') await delay(30_000);
+if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
 const proposal={status:'proposed-unverified', sections:[{title:'Billing overview', category:'business',
@@ -79,7 +79,7 @@ writeFileSync(output,JSON.stringify(proposal));
 
   const env = process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
   process.env.MEMORIES_TEST_CODEX_EXECUTABLE = fakeCodex;
-  const client = new SharedCoreClient(root);
+  let client = new SharedCoreClient(root);
   t.after(async () => {
     client.close();
     if (env === undefined) delete process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
@@ -212,4 +212,34 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.equal(revoked.status, 'review-required', JSON.stringify(revoked));
   assert.ok(!revoked.providerProposal, 'a revoked attempt never contributes content');
   await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
+
+  // Kill the owning core after the same isolated executor actually receives the prompt.
+  await configure(true);
+  writeFileSync(behavior, 'crash');
+  const interrupted = await enqueue();
+  const { pid: providerPid } = await waitFor(async () => {
+    const current = JSON.parse(readFileSync(received, 'utf8')) as { mode: string; pid?: number };
+    return current.mode === 'crash' && current.pid ? { pid: current.pid } : undefined;
+  }, 'the crash fixture to receive its input');
+  const originalCore = client.identity;
+  assert.ok(originalCore);
+  process.kill(originalCore.pid, 'SIGKILL');
+  client.close();
+  client = new SharedCoreClient(root);
+  await client.connect();
+  assert.notEqual(client.identity?.coreId, originalCore.coreId);
+  const recovered = await terminal(interrupted);
+  assert.equal(recovered.status, 'review-required', JSON.stringify(recovered));
+  assert.ok(!recovered.providerProposal, 'core restart never publishes or automatically reruns an interrupted provider attempt');
+  assert.match(JSON.stringify(await client.call('knowledge-inspect', scope)), new RegExp(first));
+  await waitFor(async () => {
+    try {
+      const stat = readFileSync(`/proc/${providerPid}/stat`, 'utf8');
+      if (stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[0] === 'Z') return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
+    return undefined;
+  }, 'orphaned provider process cleanup');
 });
