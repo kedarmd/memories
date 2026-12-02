@@ -171,24 +171,34 @@ function observations(path: string, source: string): string[] {
   return results;
 }
 
-async function sourceContents(root: string, entries: Entry[]): Promise<Map<string, string>> {
-  if (!entries.length) return new Map();
-  const hashes = [...new Set(entries.map(({ blob }) => blob))];
-  const requested = (blobs: string[]) => `${blobs.join('\n')}\n`;
-  const metadata = utf8.decode(await git(root, ['cat-file', '--batch-check'], requested(hashes))).trimEnd().split('\n');
-  let total = 0;
-  const selected: Array<{ blob: string; bytes: number }> = [];
-  for (const [index, blob] of hashes.entries()) {
+function batchRequest(blobs: string[]): string {
+  return `${blobs.join('\n')}\n`;
+}
+
+async function requireBlobs(root: string, blobs: string[]): Promise<Array<{ blob: string; bytes: number }>> {
+  if (!blobs.length) return [];
+  const hashes = [...new Set(blobs)];
+  if (!hashes.every((hash) => oid.test(hash))) throw new Error('Invalid persisted Git source evidence');
+  const metadata = utf8.decode(await git(root, ['cat-file', '--batch-check'], batchRequest(hashes))).trimEnd().split('\n');
+  return hashes.map((blob, index) => {
     const fields = new RegExp(`^${blob} blob ([0-9]+)$`, 'u').exec(metadata[index] ?? '');
     if (!fields) throw new Error('Required source blob is unavailable locally');
-    const bytes = Number(fields[1]);
+    return { blob, bytes: Number(fields[1]) };
+  });
+}
+
+async function sourceContents(root: string, entries: Entry[]): Promise<Map<string, string>> {
+  const metadata = await requireBlobs(root, entries.map(({ blob }) => blob));
+  let total = 0;
+  const selected: Array<{ blob: string; bytes: number }> = [];
+  for (const { blob, bytes } of metadata) {
     if (bytes <= maxBlobBytes && total + bytes <= maxSourceBytes) {
       total += bytes;
       selected.push({ blob, bytes });
     }
   }
   if (!selected.length) return new Map();
-  const output = await git(root, ['cat-file', '--batch'], requested(selected.map(({ blob }) => blob)));
+  const output = await git(root, ['cat-file', '--batch'], batchRequest(selected.map(({ blob }) => blob)));
   const sources = new Map<string, string>();
   let offset = 0;
   for (const { blob, bytes } of selected) {
@@ -211,6 +221,7 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
   const real = await registeredRoot(root);
   await requireCommit(real, commit);
   if (previous?.coverage === 'complete' && previous.commit === commit) {
+    await requireBlobs(real, previous.sections.map(({ citation }) => citation.blob));
     return { ...previous, base: commit, mode: 'unchanged' };
   }
   let mode: GitSnapshot['mode'] = previous ? 'fallback' : 'initial';
@@ -235,6 +246,7 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
         sections.set(section.citation.path, { ...section, citation: { ...section.citation, commit } });
       }
     }
+    await requireBlobs(real, [...sections.values()].map(({ citation }) => citation.blob));
   }
   const supported = inventory.changed.flatMap((entry) => {
     const category = categoryOf(entry.path);

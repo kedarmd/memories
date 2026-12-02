@@ -106,9 +106,11 @@ test('unknown refs, non-root paths and oversized or symlinked source are handled
 test('missing local objects fail with no fallback to working files', async (t) => {
   const root = fixture(t);
   const commit = await pinPrimary(root, 'main');
+  const accepted = await analyzeGit(root, commit, null);
   const blob = git(root, 'rev-parse', `${commit}:README.md`);
   const path = join(root, '.git', 'objects', blob.slice(0, 2), blob.slice(2));
   rmSync(path);
   await assert.rejects(analyzeGit(root, commit, null), /source blob is unavailable locally/u);
+  await assert.rejects(analyzeGit(root, commit, accepted), /source blob is unavailable locally/u);
   assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), '# Billing architecture\n');
 });
