@@ -135,7 +135,7 @@ done
 Proceed once the list shows `memories connected`. Use a fresh session on that same server after the intended provider is available.
 
 ```sh
-opencode run --server "$OC_URL" --auto --format json \
+opencode run --server "$OC_URL" --auto --format json --model opencode/deepseek-v4.1-flash-free \
   "Continue project $PROJECT_ID, task $TASK_ID. Explicitly call session_associate with a fresh sessionId opencode-stage3-fixture, sessionAgent opencode, and workspace $FIXTURE. Then call task_briefing over Memories MCP using that identity, follow the returned next step, implement it, and run the fixture tests. Do not use information from the earlier agent prompt." \
   > "$FIXTURE_ROOT/evidence/opencode-events.jsonl"
 kill "$OC_PID"
@@ -148,9 +148,17 @@ The OpenCode project config is temporary and must be removed before final fixtur
 
 ## Recorded Issue #19 experiment
 
+### Successful real handoff
+
+A fresh synthetic label parser started at fixture commit `426b92b`. Codex CLI 0.172.0 associated `codex-stage3-fixture`, implemented doubled-quote decoding, passed three assertions, and used production MCP `checkpoint_update` to save `cp_ed713b211da085f7aee113bd`. After Codex exited, a fresh CLI core (`c32f2426-9b06-407d-a6bd-834d54e1b4dd`) reloaded the receipt and its two source references.
+
+OpenCode v2.3.0 connected to the same production adapter and data root using the loopback setup above and explicit model `opencode/deepseek-v4.1-flash-free`. A fresh run received the task identity and neutral continuation instructions. Its actual MCP `session_associate` and `task_briefing` calls succeeded for `stage3-parser/quoted-labels` and returned the Codex checkpoint. OpenCode then added quote-aware comma splitting, retained doubled-quote decoding and empty fields, and saved completion checkpoint `cp_6668e5182f236f24a9685940`.
+
+The fixture diff and tests support the cited parser and assertion files (`src/labels.mjs` and `test.mjs`). All seven fixture assertions and `git diff --check` passed. A CLI briefing for `other-task` under the same OpenCode association was rejected. Stored references remain `unverified`. The default-provider invocation had failed earlier with HTTP 401. The explicit Flash Free run succeeded without credential changes. No no-packet control was run.
+
 ### Second review discovery probe
 
-With OpenCode v2.3.0, a fixture-local config and isolated XDG directories, standalone listing and the cold loopback server both initially listed zero MCP servers. Calling `GET /api/plugin` for the fixture directory on that loopback server showed `opencode.config.mcp` active. Listing MCP servers on the same server then returned `✓ memories connected`. This probe used the production Memories stdio adapter and made no provider request. The [upstream CLI readiness fix](https://github.com/anomalyco/opencode/pull/65233) describes the same plugin startup behavior. Real coding-agent continuation remains pending owner restoration of provider authentication.
+With OpenCode v2.3.0, a fixture-local config and isolated XDG directories, standalone listing and the cold loopback server both initially listed zero MCP servers. Calling `GET /api/plugin` for the fixture directory on that loopback server showed `opencode.config.mcp` active. Listing MCP servers on the same server then returned `✓ memories connected`. This probe used the production Memories stdio adapter and made no provider request. The [upstream CLI readiness fix](https://github.com/anomalyco/opencode/pull/65233) describes the same plugin startup behavior. The subsequent real coding-agent run used the explicitly selected model above.
 
 ### Review regression run (2026-12-02)
 
