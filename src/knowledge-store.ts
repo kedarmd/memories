@@ -189,13 +189,19 @@ export class KnowledgeStore {
     // A changed citation is a reason to review its decision. It is not proof the decision is obsolete.
     const matches = this.#db.prepare(`
       WITH recent AS (
-        SELECT id,payload FROM extraction_proposals WHERE project_id=?
+        SELECT id,payload,checkpoint_id,task_id,project_id FROM extraction_proposals WHERE project_id=?
         ORDER BY created_at DESC,id LIMIT 100
       )
       SELECT DISTINCT recent.id FROM recent, json_each(recent.payload,'$.claims') AS claim,
         json_each(claim.value,'$.sourceReferences') AS ref
       WHERE json_extract(claim.value,'$.kind')='decision'
         AND ref.value IN (SELECT value FROM json_each(?))
+        AND EXISTS (
+          SELECT 1 FROM checkpoints AS c, json_each(c.sources) AS source
+          WHERE c.id=recent.checkpoint_id AND c.project_id=recent.project_id AND c.task_id=recent.task_id
+            AND json_extract(source.value,'$.kind')='file'
+            AND json_extract(source.value,'$.reference')=ref.value
+        )
       ORDER BY recent.id LIMIT 5
     `).all(projectId, JSON.stringify(changed)) as Array<{ id: string }>;
     if (!matches.length) return null;
