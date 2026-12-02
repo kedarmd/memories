@@ -5,8 +5,14 @@ const MAX_RESULTS = 8;
 const MAX_CONTEXT_BYTES = 12_000;
 const STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'at', 'be', 'can', 'do', 'does', 'for', 'from', 'how',
-  'i', 'in', 'is', 'it', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'what',
-  'when', 'where', 'which', 'with',
+  'find', 'i', 'in', 'is', 'it', 'of', 'on', 'or', 'that', 'the', 'this', 'to',
+  'what', 'when', 'where', 'which', 'with',
+]);
+
+// Generated source labels and navigation words are too broad to identify a section.
+const SECTION_STOP_WORDS = new Set([
+  'cited', 'commit', 'committed', 'declared', 'file', 'files', 'git', 'lexical',
+  'line', 'lines', 'observation', 'observations', 'observed', 'source', 'sources', 'tracked',
 ]);
 
 type Primary = { branch: string; verified_branch: string | null; verified_commit: string | null };
@@ -45,15 +51,16 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
       .get(input.projectId) as Primary | undefined;
     const freshness = freshnessFor(primary, currentPrimaryCommit);
     const terms = queryTerms(input.query);
-    const match = terms.map((term) => `"${term}"`).join(' OR ');
-    const sectionRows = match ? db.prepare(`
+    const sectionMatch = terms.filter((term) => !SECTION_STOP_WORDS.has(term)).map((term) => `"${term}"`).join(' OR ');
+    const sectionRows = sectionMatch ? db.prepare(`
       SELECT s.id, s.category, s.markdown, s.citation, bm25(knowledge_fts) AS lexical
       FROM knowledge_fts JOIN knowledge_sections s
         ON s.project_id=knowledge_fts.project_id AND s.id=knowledge_fts.section_id
       WHERE knowledge_fts MATCH ? AND s.project_id=?
       ORDER BY lexical, s.id LIMIT 24
-    `).all(match, input.projectId) as SectionRow[] : [];
+    `).all(sectionMatch, input.projectId) as SectionRow[] : [];
 
+    const match = terms.map((term) => `"${term}"`).join(' OR ');
     const checkpointRows = match && input.taskId ? db.prepare(`
       SELECT c.id, c.summary, substr(c.details, 1, 1400) AS details, c.coverage, c.sources, c.created_at,
         length(c.details) > 1400 AS details_truncated,
