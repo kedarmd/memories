@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+script_path=$(readlink -f -- "$0")
+repo_dir=$(dirname -- "$(dirname -- "$script_path")")
+case "${1-}" in
+  install|disable|uninstall) exec node --experimental-strip-types "$repo_dir/src/install.ts" "$@" ;;
+  mcp) shift; exec node --experimental-strip-types "$repo_dir/src/mcp.ts" "$@" ;;
+  *) exec node --experimental-strip-types "$repo_dir/src/cli.ts" "$@" ;;
+esac
