@@ -70,8 +70,12 @@ async function stage(dataDir: string, input: unknown) {
   if (Buffer.byteLength(serialized) > MAX_INPUT_BYTES) throw new Error('Capture draft exceeds input limit.');
   const target = draftPath(dataDir, draft, true);
   const temporary = target + '.' + randomUUID();
-  writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
-  try { renameSync(temporary, target); }
+  const descriptor = openSync(temporary, 'wx', 0o600);
+  try {
+    try { writeFileSync(descriptor, serialized); }
+    finally { closeSync(descriptor); }
+    renameSync(temporary, target);
+  }
   finally {
     try { unlinkSync(temporary); }
     catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
@@ -144,7 +148,11 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     const result = await runCapture(process.argv[2] ?? '', process.argv[3] ?? defaultDataRoot(), await readStructuredInput(undefined, process.stdin));
     process.stdout.write(JSON.stringify(result) + '\n');
   } catch {
-    process.stderr.write(JSON.stringify({ status: 'failed', reason: 'Capture could not complete. Check input, active scope, and access to the private data root.' }) + '\n');
+    const delivery = process.argv[2] === 'codex-end' || process.argv[2] === 'opencode-success';
+    const reason = delivery
+      ? 'Lifecycle save could not be confirmed. Check the task briefing and use manual save if needed.'
+      : 'Capture command failed. Check input, active scope, and access to the private data root.';
+    process.stderr.write(JSON.stringify({ status: 'failed', reason }) + '\n');
     process.exitCode = 1;
   }
 }

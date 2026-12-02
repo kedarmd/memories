@@ -2,7 +2,9 @@
 
 A local-first, agent-agnostic memory system for coding sessions and software projects.
 
-> **Status:** Foundation and feasibility-spike planning. Not a functional memory application yet.
+Memories keeps task checkpoints in a private local database. Start a task in Codex or OpenCode, save progress with source references, and load a scoped briefing in a fresh session.
+
+See the [Linux daily workflow](docs/DAILY_WORKFLOW.md) for setup, commands, and harness coverage.
 
 ## What lives here
 
@@ -23,10 +25,8 @@ npm test
 npm run build
 ```
 
-The initial scaffold intentionally has no running service, database, CLI, agent adapter, or frontend. Those are introduced only after the feasibility experiments establish their required contracts.
-
 ## Constraints
 
 - Core storage and retrieval must not depend on a specific coding harness.
-- Work only within the reviewed V1 scope and named feasibility experiment.
+- Work within the approved milestone scope.
 - Keep source provenance, data integrity, and user control explicit.
