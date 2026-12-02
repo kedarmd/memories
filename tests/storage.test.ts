@@ -139,6 +139,165 @@ test('first write wins per project/task/key while identical keys in another scop
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('session association is explicit, durable, scoped, and switches without rewriting checkpoint attribution', () => {
+  const root = fixture();
+  try {
+    let store = new MemoriesStore(root);
+    store.registerProject(project('assoc-p1'));
+    store.registerProject(project('assoc-p2'));
+    store.createTask(task('assoc-p1', 'assoc-t1', 'First task'));
+    store.createTask(task('assoc-p1', 'assoc-t2', 'Second task'));
+    store.createTask(task('assoc-p2', 'assoc-t3', 'Other project task'));
+    const first = store.associateSession({ projectId: 'assoc-p1', taskId: 'assoc-t1', sessionId: 'agent-alias-1', sessionAgent: 'codex', workspace: '/fixture' });
+    assert.equal(first.taskId, 'assoc-t1');
+    assert.equal('switchedFromTaskId' in first, false);
+    store.saveCheckpoint({ ...checkpoint('assoc-p1', 'assoc-t1'), sessionId: 'agent-alias-1', sessionAgent: 'codex' });
+    const switched = store.associateSession({ projectId: 'assoc-p1', taskId: 'assoc-t2', sessionId: 'agent-alias-1', sessionAgent: 'codex', workspace: '/fixture' });
+    assert.equal(switched.switchedFromTaskId, 'assoc-t1');
+    const switchedProject = store.associateSession({ projectId: 'assoc-p2', taskId: 'assoc-t3', sessionId: 'agent-alias-1', sessionAgent: 'codex', workspace: '/other-worktree' });
+    assert.equal(switchedProject.switchedFromTaskId, 'assoc-t2');
+    assert.equal(switchedProject.switchedFromProjectId, 'assoc-p1');
+    assert.throws(() => store.associateSession({ projectId: 'assoc-p2', taskId: 'assoc-t3', sessionId: 'agent-alias-1', sessionAgent: 'opencode', workspace: '/other-worktree' }), /already in use by harness codex/);
+    assert.throws(() => store.associateSession({ projectId: 'assoc-p2', taskId: 'assoc-t2', sessionId: 'agent-alias-1', sessionAgent: 'opencode', workspace: '/other' }), /Unknown task/);
+    store.close();
+
+    store = new MemoriesStore(root);
+    const db = new Database(join(root, 'memories.sqlite'));
+    const current = db.prepare('SELECT project_id, session_id, task_id FROM session_associations').get() as { project_id: string; session_id: string; task_id: string };
+    assert.deepEqual(current, { project_id: 'assoc-p2', session_id: 'agent-alias-1', task_id: 'assoc-t3' });
+    db.close();
+    assert.equal(store.loadTask({ projectId: 'assoc-p1', taskId: 'assoc-t1' })?.checkpoints[0]?.sessionId, 'agent-alias-1');
+    assert.equal(store.loadTask({ projectId: 'assoc-p1', taskId: 'assoc-t2' })?.checkpoints.length, 0);
+    store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('association-aware checkpoint updates enforce active scope and attribution while preserving retries and legacy saves', () => {
+  const root = fixture();
+  const update = (taskId: string, dedupeKey: string, overrides: Record<string, unknown> = {}) => ({
+    ...checkpoint('update-project', taskId, dedupeKey), sessionId: 'codex-session', sessionAgent: 'codex', workspace: '/worktree', ...overrides,
+  });
+  try {
+    const store = new MemoriesStore(root);
+    store.registerProject(project('update-project'));
+    store.createTask(task('update-project', 'update-task-one', 'First update task'));
+    store.createTask(task('update-project', 'update-task-two', 'Second update task'));
+    store.associateSession({ projectId: 'update-project', taskId: 'update-task-one', sessionId: 'codex-session', sessionAgent: 'codex', workspace: '/worktree' });
+
+    const first = store.updateCheckpoint(update('update-task-one', 'update-key', { summary: 'first committed' }));
+    assert.equal(first.status, 'saved');
+    assert.throws(() => store.updateCheckpoint(update('update-task-one', 'missing-session', { sessionId: 'unknown-session' })), /not actively associated/);
+    assert.throws(() => store.updateCheckpoint(update('update-task-two', 'wrong-task')), /not actively associated/);
+    assert.throws(() => store.updateCheckpoint(update('update-task-one', 'wrong-agent', { sessionAgent: 'opencode' })), /not actively associated/);
+    assert.throws(() => store.updateCheckpoint(update('update-task-one', 'wrong-workspace', { workspace: '/other-worktree' })), /not actively associated/);
+
+    store.associateSession({ projectId: 'update-project', taskId: 'update-task-two', sessionId: 'codex-session', sessionAgent: 'codex', workspace: '/worktree' });
+    store.associateSession({ projectId: 'update-project', taskId: 'update-task-one', sessionId: 'other-session', sessionAgent: 'codex', workspace: '/worktree' });
+    for (const attribution of [
+      { sessionId: 'unknown-session' }, { sessionId: 'other-session' },
+      { sessionAgent: 'opencode' }, { workspace: '/other-worktree' },
+    ]) {
+      assert.throws(() => store.updateCheckpoint(update('update-task-one', 'update-key', attribution)), /different session attribution/);
+    }
+    const retry = store.updateCheckpoint(update('update-task-one', 'update-key', { summary: 'retry after switch' }));
+    assert.equal(retry.id, first.id);
+    assert.equal(retry.summary, 'first committed');
+    assert.throws(() => store.updateCheckpoint(update('update-task-one', 'new-old-task-key')), /not actively associated/);
+    const second = store.updateCheckpoint(update('update-task-two', 'task-two-key'));
+    assert.equal(second.taskId, 'update-task-two');
+
+    const { sessionId: _legacySessionId, ...legacyInput } = checkpoint('update-project', 'update-task-two', 'legacy-stage1-key');
+    const legacy = store.saveCheckpoint({ ...legacyInput, sessionAgent: 'legacy-client' });
+    assert.equal(legacy.status, 'saved');
+    assert.throws(() => store.updateCheckpoint(update('update-task-two', 'legacy-stage1-key')), /different session attribution/);
+    store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('briefing checkpoint array fits the exact serialized byte budget with escaped and Unicode text', async () => {
+  const root = fixture();
+  const store = new MemoriesStore(root);
+  try {
+    store.registerProject(project('byte-project'));
+    store.createTask(task('byte-project', 'byte-task'));
+    const scope = { projectId: 'byte-project', taskId: 'byte-task', sessionId: 'byte-session' };
+    store.associateSession({ ...scope, sessionAgent: 'codex', workspace: '/fixture' });
+    const escaped = '\u0001'.repeat(1999);
+    const saved = store.saveCheckpoint({
+      ...checkpoint(scope.projectId, scope.taskId),
+      summary: 'S' + escaped, workspace: 'W' + escaped,
+      coverage: { status: 'partial', notes: 'N' + escaped },
+      details: 'Progress. ' + '😀\u0001'.repeat(6000) + ' NEXT: Finish.',
+    });
+    const packet = store.loadTaskBriefing(scope)!;
+    const latest = packet.checkpoints[0]!;
+    assert.equal(latest.id, saved.id);
+    assert.equal(latest.metadataTruncated, true);
+    assert.equal(latest.detailsTruncated, true);
+    assert.match(latest.details, /^Progress.*NEXT: Finish\.$/s);
+    assert.doesNotMatch(latest.details, /[\uD800-\uDFFF]/u);
+    assert.ok(Buffer.byteLength(JSON.stringify(packet.checkpoints)) <= 32_000);
+    assert.deepEqual(store.loadTaskBriefing(scope), packet);
+    const exactScope = { ...scope, taskId: 'exact-task' };
+    store.createTask(task(scope.projectId, exactScope.taskId, 'Exact byte budget'));
+    store.associateSession({ ...exactScope, sessionAgent: 'codex', workspace: '/fixture' });
+    const exactInput = { ...checkpoint(scope.projectId, exactScope.taskId), details: 'x' };
+    const baseline = store.saveCheckpoint(exactInput);
+    const baselineBytes = Buffer.byteLength(JSON.stringify([{
+      ...baseline, detailsTruncated: false, sourcesOmitted: false, omittedSourceCount: 0,
+    }]));
+    // Use a fresh key of equal length so the serialized overhead stays constant.
+    const remaining = 32_000 - baselineBytes;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const exact = store.saveCheckpoint({
+      ...exactInput, dedupeKey: 'y'.repeat(exactInput.dedupeKey.length),
+      details: 'x' + '\u0001'.repeat(Math.floor(remaining / 6)) + 'y'.repeat(remaining % 6),
+    });
+    const exactPacket = store.loadTaskBriefing(exactScope)!;
+    assert.equal(exactPacket.checkpoints[0]?.id, exact.id);
+    assert.equal(Buffer.byteLength(JSON.stringify(exactPacket.checkpoints)), 32_000);
+
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('task briefing retains latest context and explicitly omits oversized sources and older history', async () => {
+  const root = fixture();
+  try {
+    const store = new MemoriesStore(root);
+    store.registerProject(project('bounded-project'));
+    store.createTask(task('bounded-project', 'bounded-task'));
+    for (let i = 0; i < 7; i += 1) store.saveCheckpoint({ ...checkpoint('bounded-project', 'bounded-task', `key-${i}`, `older-checkpoint-${i}`), details: 'older details '.repeat(800) });
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 5));
+    store.saveCheckpoint({
+      ...checkpoint('bounded-project', 'bounded-task', 'latest-key', 'LATEST ESSENTIAL SUMMARY'),
+      details: `Latest progress starts here. ${'essential current context '.repeat(250)} NEXT STEP: retain the quoted-field rule and decode doubled quotes.`,
+      sources: Array.from({ length: 24 }, (_, index) => ({ reference: `src/generated-${index}-${'r'.repeat(1_800)}`, kind: 'file' as const })),
+    });
+    store.associateSession({ projectId: 'bounded-project', taskId: 'bounded-task', sessionId: 'bounded-session', sessionAgent: 'codex', workspace: '/synthetic' });
+    assert.throws(() => store.loadTaskBriefing({ projectId: 'bounded-project', taskId: 'bounded-task', sessionId: 'unassociated-session' }), /not associated/);
+    const packet = store.loadTaskBriefing({ projectId: 'bounded-project', taskId: 'bounded-task', sessionId: 'bounded-session' });
+    assert.ok(packet);
+    assert.ok(Buffer.byteLength(JSON.stringify(packet)) < 36_000);
+    assert.ok(packet.omittedCheckpointCount > 0);
+    assert.equal(packet.truncated, true);
+    assert.equal(packet.checkpoints[0]?.summary, 'LATEST ESSENTIAL SUMMARY');
+    assert.equal(packet.checkpoints[0]?.sources.length, 0);
+    assert.equal(packet.checkpoints[0]?.sourcesOmitted, true);
+    assert.equal(packet.checkpoints[0]?.omittedSourceCount, 24);
+    assert.match(packet.checkpoints[0]?.details ?? '', /NEXT STEP: retain the quoted-field rule and decode doubled quotes/);
+    assert.equal(packet.checkpoints[0]?.detailsTruncated, false);
+    assert.ok(packet.checkpoints.every((item) => item.verification === 'unverified'));
+
+    store.createTask(task('bounded-project', 'empty-task', 'No checkpoint history'));
+    store.associateSession({ projectId: 'bounded-project', taskId: 'empty-task', sessionId: 'empty-session', sessionAgent: 'codex', workspace: '/synthetic' });
+    const empty = store.loadTaskBriefing({ projectId: 'bounded-project', taskId: 'empty-task', sessionId: 'empty-session' });
+    assert.deepEqual(empty?.checkpoints, []);
+    assert.equal(empty?.omittedCheckpointCount, 0);
+    assert.equal(empty?.truncated, false);
+    store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('migration upgrade preserves existing identity and checkpoint rows and is repeatable', () => {
   const root = fixture();
   try {
@@ -225,12 +384,22 @@ test('checkpoint saved in one CLI process loads in a separate process after DB r
   try {
     invoke('register-project', project('p-cli'));
     invoke('task-create', task('p-cli', 't-cli'));
+    invoke('session-associate', { projectId: 'p-cli', taskId: 't-cli', sessionId: 'codex-local-alias', sessionAgent: 'codex', workspace });
     const saved = invoke('checkpoint-save', checkpoint('p-cli', 't-cli'));
+    const update = invoke('checkpoint-update', {
+      ...checkpoint('p-cli', 't-cli', 'cli-update', 'Association-aware CLI update'),
+      sessionId: 'codex-local-alias', sessionAgent: 'codex', workspace,
+    });
+    assert.equal((update.result as { status: string }).status, 'saved');
     const loaded = invoke('task-load', { projectId: 'p-cli', taskId: 't-cli' });
     const result = loaded.result as { checkpoints: Array<{ id: string; status: string; sources: Array<{ verification: string }> }> };
-    assert.equal(result.checkpoints[0]?.id, (saved.result as { id: string }).id);
-    assert.equal(result.checkpoints[0]?.status, 'saved');
-    assert.equal(result.checkpoints[0]?.sources[0]?.verification, 'unverified');
+    const legacySaved = result.checkpoints.find((item) => item.id === (saved.result as { id: string }).id);
+    assert.equal(legacySaved?.status, 'saved');
+    assert.equal(legacySaved?.sources[0]?.verification, 'unverified');
+    const briefing = invoke('task-briefing', { projectId: 'p-cli', taskId: 't-cli', sessionId: 'codex-local-alias' }).result as { checkpoints: Array<{ id: string }>; truncated: boolean };
+    assert.ok(briefing.checkpoints.some((item) => item.id === (saved.result as { id: string }).id));
+    assert.ok(briefing.checkpoints.some((item) => item.id === (update.result as { id: string }).id));
+    assert.equal(briefing.truncated, false);
     assert.equal(readFileSync(join(workspace, 'AGENTS.md'), 'utf8'), 'preserve this fixture\n');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

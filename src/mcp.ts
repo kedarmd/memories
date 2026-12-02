@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { SharedCoreClient, runCoreMode } from './shared-core.ts';
-import { createTaskInput, defaultDataRoot, loadTaskInput, registerProjectInput, saveCheckpointInput } from './storage.ts';
+import { associateSessionInput, createTaskInput, defaultDataRoot, loadTaskBriefingInput, loadTaskInput, registerProjectInput, saveCheckpointInput, updateCheckpointInput } from './storage.ts';
 import { MAX_MCP_FRAME_BYTES } from './runtime-limits.ts';
 
 const dataDirIndex = process.argv.indexOf('--data-dir');
@@ -13,7 +13,7 @@ const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDa
 const core = new SharedCoreClient(dataRoot);
 const server = new McpServer({ name: 'memories', version: '0.2.0' }, { maxToolInputElements: 2_000 });
 
-function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'checkpoint-save' | 'task-load'): void {
+function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing'): void {
   server.registerTool(name, { description, inputSchema: schema }, async (input, extra) => {
     try {
       const result = await core.call(operation, schema.parse(input), extra.signal);
@@ -29,8 +29,11 @@ function addTool(name: string, description: string, schema: z.ZodObject, operati
 
 addTool('register_project', 'Register or reuse a project in the shared Memories database.', registerProjectInput, 'register-project');
 addTool('task_create', 'Create or reuse a task under an explicit project scope.', createTaskInput, 'task-create');
+addTool('session_associate', 'Explicitly associate this named coding session with one task; calling again explicitly switches its active task.', associateSessionInput, 'session-associate');
 addTool('checkpoint_save', 'Persist an attributed checkpoint; saved means durably committed only.', saveCheckpointInput, 'checkpoint-save');
+addTool('checkpoint_update', 'Persist an attributed checkpoint only when this session is actively associated with the same project, task, harness, and workspace.', updateCheckpointInput, 'checkpoint-update');
 addTool('task_load', 'Load up to 20 checkpoints for an explicit project and task.', loadTaskInput, 'task-load');
+addTool('task_briefing', 'Load a deterministic source-attributed briefing for one explicitly associated session, project, and task, bounded to 32,000 checkpoint bytes.', loadTaskBriefingInput, 'task-briefing');
 server.resource('runtime-identity', 'memories://runtime/identity', async (uri) => ({
   contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(core.identity) }],
 }));

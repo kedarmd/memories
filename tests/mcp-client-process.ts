@@ -23,6 +23,9 @@ const listed = await client.listTools();
 const names = listed.tools.map((tool) => tool.name).sort();
 const project = resultValue(await client.callTool({ name: 'register_project', arguments: { id: projectId, name: `Synthetic ${role}` } }));
 const task = resultValue(await client.callTool({ name: 'task_create', arguments: { id: taskId, projectId, objective: `Synthetic objective ${role}` } }));
+const association = resultValue(await client.callTool({ name: 'session_associate', arguments: {
+  projectId, taskId, sessionId: `session-${role}`, sessionAgent: role === 'one' ? 'codex' : 'opencode', workspace: `/synthetic/${role}`,
+} }));
 const checkpointArgs = {
   projectId, taskId, dedupeKey: 'same-key-across-scopes', summary: `summary-${role}`, details: `details-${role}`,
   sessionAgent: 'integration-test', sessionId: `session-${role}`, workspace: '/synthetic/workspace',
@@ -30,10 +33,20 @@ const checkpointArgs = {
   sources: [{ reference: 'synthetic.ts', kind: 'file', note: 'not independently verified' }],
 };
 const saved = resultValue(await client.callTool({ name: 'checkpoint_save', arguments: checkpointArgs }));
+const updated = resultValue(await client.callTool({ name: 'checkpoint_update', arguments: {
+  ...checkpointArgs, dedupeKey: 'association-aware-update', summary: `updated-${role}`,
+  sessionAgent: role === 'one' ? 'codex' : 'opencode', workspace: `/synthetic/${role}`,
+} }));
+const wrongAssociationUpdate = await client.callTool({ name: 'checkpoint_update', arguments: {
+  ...checkpointArgs, taskId: role === 'one' ? 'task-two' : 'task-one', dedupeKey: 'wrong-active-task',
+  sessionAgent: role === 'one' ? 'codex' : 'opencode', workspace: `/synthetic/${role}`,
+} });
 const retryArgs = { ...checkpointArgs, summary: `changed-${role}`, details: 'retry payload must not replace original' };
 const retried = resultValue(await client.callTool({ name: 'checkpoint_save', arguments: retryArgs }));
 const packet = resultValue(await client.callTool({ name: 'task_load', arguments: { projectId, taskId } }));
+const briefing = resultValue(await client.callTool({ name: 'task_briefing', arguments: { projectId, taskId, sessionId: `session-${role}` } }));
 const wrongScope = resultValue(await client.callTool({ name: 'task_load', arguments: { projectId, taskId: role === 'one' ? 'task-two' : 'task-one' } }));
+const unassociatedBriefing = await client.callTool({ name: 'task_briefing', arguments: { projectId, taskId: role === 'one' ? 'task-two' : 'task-one', sessionId: `session-${role}` } });
 resultValue(await client.callTool({ name: 'register_project', arguments: { id: 'project-shared-race', name: 'Synthetic shared retry project' } }));
 resultValue(await client.callTool({ name: 'task_create', arguments: { id: 'task-shared-race', projectId: 'project-shared-race', objective: 'Concurrent MCP checkpoint retry fixture' } }));
 const sharedSaved = resultValue(await client.callTool({ name: 'checkpoint_save', arguments: {
@@ -55,4 +68,4 @@ try { unknownRejected = Boolean((await client.callTool({ name: 'not_a_memories_o
 
 await new Promise((resolve) => setTimeout(resolve, 600));
 await client.close();
-process.stdout.write(`${JSON.stringify({ serverInfo: client.getServerVersion(), serverCapabilities: client.getServerCapabilities(), names, project, task, saved, retried, packet, wrongScope, sharedSaved, sharedPacket, identity, invalidRejected, oversizedRejected, unknownRejected })}\n`);
+process.stdout.write(`${JSON.stringify({ serverInfo: client.getServerVersion(), serverCapabilities: client.getServerCapabilities(), names, project, task, association, saved, updated, wrongAssociationUpdateRejected: Boolean(wrongAssociationUpdate.isError), retried, packet, briefing, wrongScope, unassociatedBriefingRejected: Boolean(unassociatedBriefing.isError), sharedSaved, sharedPacket, identity, invalidRejected, oversizedRejected, unknownRejected })}\n`);

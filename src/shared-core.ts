@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, MemoriesStore, type CreateTask, type LoadTask, type RegisterProject, type SaveCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -28,8 +28,11 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
   z.object({ op: z.literal('register-project'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-create'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('checkpoint-update'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('task-briefing'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -61,7 +64,7 @@ function paths(root: string): { root: string; dir: string; socket: string; lock:
 
 function classify(error: unknown): { code: string; message: string } {
   const message = error instanceof Error ? error.message : String(error);
-  const code = message.includes('Unknown project') || message.includes('Unknown task') ? 'scope_error' :
+  const code = message.includes('Unknown project') || message.includes('Unknown task') || message.includes('not actively associated') || message.includes('not associated with task') ? 'scope_error' :
     message.includes('already exists') || message.includes('already in use') ? 'conflict' :
       error instanceof z.ZodError ? 'invalid_input' : 'application_error';
   return { code, message };
@@ -237,19 +240,23 @@ async function runCore(root: string): Promise<void> {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
             case 'register-project': return store.registerProject(request.input as RegisterProject);
             case 'task-create': return store.createTask(request.input as CreateTask);
+            case 'session-associate': return store.associateSession(request.input as AssociateSession);
             case 'checkpoint-save': return store.saveCheckpoint(request.input as SaveCheckpoint);
+            case 'checkpoint-update': return store.updateCheckpoint(request.input as UpdateCheckpoint);
             case 'task-load': return store.loadTask(request.input as LoadTask);
+            case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
-      const committedKey = request.op === 'checkpoint-save' && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
-      if (request.op === 'checkpoint-save' && process.env.MEMORIES_TEST_COMMITTED_FILE &&
+      const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
+      const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
+      if (checkpointWrite && process.env.MEMORIES_TEST_COMMITTED_FILE &&
           (process.env.MEMORIES_TEST_COMMITTED_KEY === undefined || committedKey === process.env.MEMORIES_TEST_COMMITTED_KEY)) {
         writeFileSync(process.env.MEMORIES_TEST_COMMITTED_FILE, JSON.stringify(result), { mode: 0o600 });
       }
       const delayKey = process.env.MEMORIES_TEST_RESPONSE_DELAY_KEY;
-      const dedupeKey = request.op === 'checkpoint-save' && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
+      const dedupeKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
       const responseDelay = delayKey === undefined || dedupeKey === delayKey ? Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0') : 0;
       if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
       writeLine(socket, { id, ok: true, result }, outboundBySocket, clients);
