@@ -12,12 +12,15 @@ Read `docs/PRD.md`, `docs/ARCHITECTURE.md`, `docs/ENGINEERING_PRINCIPLES.md`, `d
 - Preserve citations and uncertainty; do not invent file paths, line ranges, commits, or source evidence.
 - Run tests and report precisely what was validated, what failed, and what remains unverified.
 
-## Issue-driven, strictly sequential workflow
+## Milestone-driven delivery workflow
 
-- Use GitHub Issues for approved units of work and GitHub PRs for review evidence. The roadmap is `docs/IMPLEMENTATION_PLAN.md`; do not maintain a duplicate progress tracker.
-- Only start work after the owner explicitly selects/approves an issue. The existence of an issue or a milestone is not authorization.
-- Work on **one issue at a time**. If its PR is open, revise that PR rather than starting a new implementation issue. Never begin another task until the owner merges and accepts the current work.
-- Before making edits, use `gh` to verify the repo, current issue, prerequisites, and open PR state. Read referenced docs and stop if requirements conflict.
-- Keep each PR scoped to its issue; include corresponding tests, evidence, limitations, and doc changes. Reference the issue in the PR using `Refs #N`; do not auto-close issues without owner confirmation.
-- Codex may create branches, commits, issue drafts approved by the owner, and PRs; may suggest scope changes; and must **not** self-approve, merge PRs, close an issue as accepted, change architectural requirements without review, or silently start the next issue.
+- Use GitHub Issues for approved outcomes and GitHub PRs for review evidence. The roadmap is `docs/IMPLEMENTATION_PLAN.md`; do not maintain a duplicate progress tracker.
+- Obtain explicit owner approval of a bounded delivery batch (scope, acceptance gates, exclusions and dependencies). A roadmap entry or issue alone is not authorization. Once approved, Codex may plan, create and execute its constituent work packages without asking for approval at every internal step. Do not start another batch before owner acceptance.
+- Before editing, use `gh` to verify the repository, approved scope, prerequisites, and open PR state. Read referenced docs; stop on unresolved conflicts.
+- Act as lead orchestrator: identify dependency order and file ownership; parallelize independent work packages with available subagents in isolated branches/worktrees. Sequence shared contracts, migrations and overlapping edits; integrate centrally and validate the combined result. If subagents are unavailable, implement serially without additional approval gates.
+- Prefer one integrated, reviewable PR per delivery batch; split independently risky or oversized changes into coordinated PRs only when justified. Never merge unapproved dependencies or represent unmerged prerequisites as released. Use `Refs #N` and preserve owner acceptance of issues.
+- Before requesting external review, run a separate reviewer pass against the approved acceptance criteria, diff, and tests (fresh reviewer context where available). Resolve actionable findings autonomously, rerun affected checks, and report unresolved risks. Do not claim independent review if only self-review was possible.
+- Apply risk-based review: high-risk persistence, migrations, process lifecycle, security, privacy, consent, and configuration/data-changing paths retain rigorous negative/failure tests and independent review; medium-risk adapters, retrieval and business logic require targeted automated/integration checks and internal review; low-risk documentation, presentation and CLI ergonomics need proportionate checks. Classify by behavior, not file type. Preserve all applicable engineering gates.
+- Iterate on review feedback without waiting for owner approval unless it changes scope, architecture, security/privacy boundaries, provider consent, or risks existing data. Stop for genuine blockers or decisions beyond the approved batch; do not manufacture success.
+- Codex may create branches, commits, in-scope issues and PRs; may suggest scope changes; and must **not** self-approve, merge PRs, close an issue as accepted, or silently expand the approved batch. The owner controls final acceptance and merges.
 - Treat `AGENTS.md` as workflow guidance, not a security boundary. GitHub permissions and branch protection enforce permissions if needed.
