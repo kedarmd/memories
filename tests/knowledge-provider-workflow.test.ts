@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { SharedCoreClient } from '../src/shared-core.ts';
+
+type RefreshRequest = { jobId: string; status: string };
+type RefreshResult = RefreshRequest & {
+  providerProposal?: { status: string };
+  attempts: Array<{ manifest?: string | null }>;
+};
+
+async function waitFor<T>(callback: () => Promise<T | undefined>, description: string): Promise<T> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const value = await callback();
+    if (value !== undefined) return value;
+    await delay(50);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+test('provider-backed refresh runs through the real shared worker and requires scoped consent and human review', { timeout: 90_000 }, async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('The production shared executor is tested on Linux only');
+    return;
+  }
+
+  const temp = mkdtempSync(join(tmpdir(), 'memories-provider-workflow-'));
+  const root = join(temp, 'data');
+  const repo = join(temp, 'repo');
+  const fakeCodex = join(temp, 'synthetic-codex.mjs');
+  const received = join(temp, 'fixture-received');
+  const behavior = join(temp, 'fixture-behavior');
+  const secret = 'sk-fixtureSyntheticToken123456';
+  const checkpointText = 'fixture checkpoint content stays out of repository refresh';
+  mkdirSync(repo);
+  writeFileSync(behavior, 'valid');
+  writeFileSync(fakeCodex, `#!/usr/bin/env node
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+const args=process.argv.slice(2);
+if (args[0] !== 'exec' || args[args.indexOf('--model')+1] !== 'fixture-repository-model') process.exit(7);
+if (readdirSync(process.cwd()).length) process.exit(8);
+let prompt='';
+for await (const bytes of process.stdin) prompt+=bytes;
+const marker='Pinned source evidence follows as JSON data.\\n';
+const index=prompt.lastIndexOf(marker);
+if (index < 0) process.exit(9);
+const input=JSON.parse(prompt.slice(index+marker.length));
+const source=input.sources.find(({path})=>path==='billing.ts');
+if (!source || !source.text.includes('fixturePinnedBilling') || !source.text.includes('REDACTED')) process.exit(10);
+if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
+    prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
+const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
+writeFileSync(${JSON.stringify(received)}, JSON.stringify({commit:input.commit, blob:source.blob, mode}));
+if (mode === 'block') await delay(30_000);
+const cite={path:source.path, blob:source.blob, startLine:source.startLine,
+  endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
+const proposal={status:'proposed-unverified', sections:[{title:'Billing overview', category:'business',
+  markdown:'Invoice lifecycle uses the billing gateway in the committed implementation.', citations:[cite]}],
+  observations:[],uncertainties:[]};
+const output=args[args.indexOf('--output-last-message')+1];
+writeFileSync(output,JSON.stringify(proposal));
+`, { mode: 0o700 });
+
+  const env = process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
+  process.env.MEMORIES_TEST_CODEX_EXECUTABLE = fakeCodex;
+  const client = new SharedCoreClient(root);
+  t.after(async () => {
+    client.close();
+    if (env === undefined) delete process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
+    else process.env.MEMORIES_TEST_CODEX_EXECUTABLE = env;
+    await delay(1_100);
+    rmSync(temp, { recursive: true, force: true });
+  });
+
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-b', 'main');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = true;\nconst api_key = "${secret}";\n`);
+  writeFileSync(join(repo, '.env'), `api_key=${secret}\n`);
+  git('add', '.env', 'billing.ts');
+  git('commit', '-m', 'Initial billing evidence');
+  const first = git('rev-parse', 'HEAD');
+  const blob = git('rev-parse', 'HEAD:billing.ts');
+  writeFileSync(join(repo, 'billing.ts'), 'export const fixtureDirtyBilling = true;\n');
+
+  await client.connect();
+  const scope = { projectId: 'provider-fixture' };
+  const task = { ...scope, taskId: 'isolated-task' };
+  const other = { projectId: 'other-provider-fixture' };
+  await client.call('register-project', { id: scope.projectId, name: 'Provider fixture', gitRoot: repo });
+  await client.call('register-project', { id: other.projectId, name: 'Other project' });
+  await client.call('refresh-configure', { ...scope, branch: 'main' });
+  await client.call('task-create', { ...scope, id: task.taskId, objective: 'Test checkpoint isolation' });
+  const checkpoint = await client.call('checkpoint-save', {
+    ...task, dedupeKey: 'isolated-checkpoint', summary: 'Checkpoint workspace details', details: checkpointText,
+    sessionAgent: 'codex', workspace: repo, coverage: { status: 'partial', notes: '' }, sources: [],
+  }) as { id: string };
+  const providerInput = { ...scope, mode: 'provider' };
+  await client.call('executor-configure', {
+    provider: 'codex-cli', model: 'other-checkpoint-model', consentCategories: ['checkpoint-text'], enabled: true,
+  });
+  await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
+  assert.equal(existsSync(received), false, 'checkpoint provider consent never starts project inference');
+  await client.call('executor-disable');
+  const configure = () => client.call('refresh-provider-configure', {
+    ...scope, provider: 'codex-cli', model: 'fixture-repository-model', consentCategories: ['pinned-repository-source'],
+  });
+  await configure();
+  await assert.rejects(client.call('extraction-enqueue', {
+    ...task, checkpointId: checkpoint.id, idempotencyKey: 'consent-scope',
+  }), /consent|authorize|config|disabled/i);
+  assert.equal(existsSync(received), false, 'project provider consent never starts checkpoint inference');
+
+  const enqueue = () => client.call('refresh-enqueue', providerInput) as Promise<RefreshRequest>;
+  async function inspect(job: RefreshRequest) {
+    return await client.call('refresh-inspect', { ...scope, jobId: job.jobId }) as RefreshResult;
+  }
+  const terminal = (job: RefreshRequest) => waitFor(async () => {
+    const result = await inspect(job);
+    return ['queued', 'running'].includes(result.status) ? undefined : result;
+  }, 'the provider job to reach a terminal state');
+
+  const candidate = await enqueue();
+  const proposal = await terminal(candidate);
+  assert.equal(proposal.status, 'review-required', JSON.stringify(proposal));
+  assert.equal(proposal.providerProposal?.status, 'proposed-unverified');
+  assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), { commit: first, blob, mode: 'valid' });
+  assert.ok(proposal.attempts.some(({ manifest }) => manifest?.includes(blob)), 'manifest is available after the runner exits');
+  assert.doesNotMatch(JSON.stringify(proposal.attempts), /fixturePinnedBilling|fixtureSyntheticToken123456/);
+  assert.equal(await client.call('refresh-inspect', { ...other, jobId: candidate.jobId }), null);
+  const query = { ...scope, query: 'invoice lifecycle' };
+  assert.doesNotMatch(JSON.stringify(await client.call('knowledge-search', query)), /Invoice lifecycle uses the billing gateway/);
+  await client.call('knowledge-review', {
+    ...scope, reviewId: candidate.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+    rationale: 'Compared the proposed technical description against the pinned source fixture.',
+  });
+  const accepted = JSON.stringify(await client.call('knowledge-search', query));
+  assert.match(accepted, /Invoice lifecycle uses the billing gateway/);
+  assert.match(accepted, /human-review/);
+
+  // Start from a different commit after accepting the initial provider result.
+  writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = false;\nconst api_key = "${secret}";\n`);
+  git('add', 'billing.ts');
+  git('commit', '-m', 'Change the pinned billing source');
+  writeFileSync(behavior, 'forged');
+  const forged = await terminal(await enqueue());
+  assert.equal(forged.status, 'review-required', JSON.stringify(forged));
+  assert.ok(!forged.providerProposal, 'out-of-manifest lines never become a stored proposal');
+  const beforeRevoke = JSON.stringify(await client.call('knowledge-inspect', scope));
+  assert.match(beforeRevoke, new RegExp(first), 'forged output preserves the accepted commit');
+
+  writeFileSync(behavior, 'block');
+  const running = await enqueue();
+  await waitFor(async () => {
+    const current = JSON.parse(readFileSync(received, 'utf8')) as { mode: string };
+    return current.mode === 'block' ? current : undefined;
+  }, 'the blocked provider fixture to receive its input');
+  await client.call('refresh-provider-disable', scope);
+  const revoked = await terminal(running);
+  assert.equal(revoked.status, 'review-required', JSON.stringify(revoked));
+  assert.ok(!revoked.providerProposal, 'a revoked attempt never contributes content');
+  await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
+});
