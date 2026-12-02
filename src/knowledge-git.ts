@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { GitSnapshot, KnowledgeSection } from './knowledge-contracts.ts';
+import type { GitCitation, GitSnapshot, KnowledgeSection } from './knowledge-contracts.ts';
 
 const oidPattern = '(?:[a-f0-9]{40}|[a-f0-9]{64})';
 const oid = new RegExp(`^${oidPattern}$`, 'u');
@@ -92,15 +92,18 @@ function records(output: Buffer): string[] {
   return utf8.decode(output.subarray(0, -1)).split('\0');
 }
 
-async function fullInventory(root: string, commit: string): Promise<Inventory> {
-  const output = await git(root, ['ls-tree', '-r', '-z', '--full-tree', commit]);
-  const changed = records(output).map((row) => {
+function treeEntries(output: Buffer): Entry[] {
+  return records(output).map((row) => {
     const tab = row.indexOf('\t');
     const [mode, type, blob] = row.slice(0, tab).split(' ');
     if (tab === -1 || !mode || !type || !blob || !oid.test(blob)) throw new Error('Invalid Git tree evidence');
     return { path: row.slice(tab + 1), mode, blob };
   });
-  return { changed, removed: [] };
+}
+
+async function fullInventory(root: string, commit: string): Promise<Inventory> {
+  const output = await git(root, ['ls-tree', '-r', '-z', '--full-tree', commit]);
+  return { changed: treeEntries(output), removed: [] };
 }
 
 async function incrementalInventory(root: string, base: string, commit: string): Promise<Inventory> {
@@ -287,4 +290,49 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
     notes,
     sections: [...sections.values()].sort((a, b) => a.citation.path < b.citation.path ? -1 : a.citation.path > b.citation.path ? 1 : 0),
   };
+}
+
+const MAX_PROVIDER_PATHS = 16;
+
+function providerSourcePath(path: string): boolean {
+  if (!categoryOf(path) || Buffer.byteLength(path) > 300 || !/^[a-zA-Z0-9_. /-]+$/u.test(path)) return false;
+  const visiblePath = path.replace(/^\.github\/workflows\//u, '').replace(/^\.editorconfig$/u, 'editorconfig');
+  return visiblePath.split('/').every((part) => part && !part.startsWith('.') &&
+    !/(?:secret|credential|passwd|password|private[-_]?key|token(?:s|[._-]|$))/iu.test(part)) &&
+    !/\.(?:pem|key|pfx|p12|jks|keystore)$/iu.test(path);
+}
+
+export async function readProviderSources(root: string, commit: string, paths: GitCitation[], redact: (text: string) => string):
+Promise<{ sources: Array<{ path: string; blob: string; text: string }>; omissions: string[] }> {
+  const real = await registeredRoot(root);
+  await requireCommit(real, commit);
+  const unique = [...new Map(paths.map((citation) => [citation.path, citation])).values()];
+  if (unique.some((citation) => citation.commit !== commit || !oid.test(citation.blob))) {
+    throw new Error('Provider source selection does not match the pinned commit');
+  }
+  const eligible = unique.filter(({ path }) => providerSourcePath(path) && redact(path) === path);
+  const chosen = eligible.slice(0, MAX_PROVIDER_PATHS);
+  const omissions: string[] = [];
+  if (eligible.length !== unique.length) omissions.push('Source paths outside the provider allowlist were omitted.');
+  if (chosen.length !== eligible.length) omissions.push('The provider source file limit was reached.');
+  if (!chosen.length) return { sources: [], omissions };
+  const tree = treeEntries(await git(real, [
+    '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', commit, '--', ...chosen.map(({ path }) => path),
+  ]));
+  const entriesByPath = new Map(tree.map((entry) => [entry.path, entry]));
+  const entries = chosen.map(({ path, blob }) => {
+    const entry = entriesByPath.get(path);
+    if (!entry || entry.blob !== blob || (entry.mode !== '100644' && entry.mode !== '100755')) {
+      throw new Error('Provider source is not a matching regular file in the pinned Git tree');
+    }
+    return entry;
+  });
+  const contents = await sourceContents(real, entries);
+  const sources = entries.flatMap(({ path, blob }) => {
+    const text = contents.get(blob);
+    if (text === undefined || /-----BEGIN [^-\r\n]*PRIVATE KEY-----/iu.test(text)) return [];
+    return [{ path, blob, text }];
+  });
+  if (sources.length !== chosen.length) omissions.push('Unavailable, oversized, non-text, or private-key source was omitted.');
+  return { sources, omissions };
 }
