@@ -1,0 +1,1 @@
+ALTER TABLE `extraction_attempts` ADD `provider_started_at` text;

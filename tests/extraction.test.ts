@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,6 +55,16 @@ async function waitForPids(dir: string, names: string[]): Promise<number[]> {
 }
 
 function pidIsAlive(pid: number): boolean {
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+      if (fields[0] === 'Z' || fields[0] === 'X') return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
   try { process.kill(pid, 0); return true; }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
@@ -72,14 +83,15 @@ async function forceCleanup(pids: number[]): Promise<void> {
 }
 
 function parentAndGrandchildScript(dir: string, outputLimit = false, detachGrandchild = false): string {
-  const grandchild = `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(join(dir, 'grandchild.pid'))}, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
+  const grandchild = `import { writeFileSync } from 'node:fs'; process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); writeFileSync(${JSON.stringify(join(dir, 'grandchild.pid'))}, String(process.pid));`;
   return [
     "import { writeFileSync } from 'node:fs';",
+    "import { existsSync } from 'node:fs';",
     "import { spawn } from 'node:child_process';",
     `writeFileSync(${JSON.stringify(join(dir, 'parent.pid'))}, String(process.pid));`,
     "process.on('SIGTERM', () => {});",
     `spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit', detached: ${detachGrandchild} });`,
-    outputLimit ? "setTimeout(() => process.stdout.write('x'.repeat(1024)), 100);" : '',
+    outputLimit ? `const readiness = setInterval(() => { if (existsSync(${JSON.stringify(join(dir, 'grandchild.pid'))})) { clearInterval(readiness); process.stdout.write('x'.repeat(1024)); } }, 5);` : '',
     'setInterval(() => {}, 1000);',
   ].filter(Boolean).join('\n');
 }
