@@ -11,3 +11,5 @@ CREATE TABLE `refresh_attempts` (
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX `refresh_attempt_scope` ON `refresh_attempts` (`job_id`,`ordinal`);
+--> statement-breakpoint
+CREATE INDEX `extraction_proposals_project_recent` ON `extraction_proposals` (`project_id`,"created_at" DESC,`id`);

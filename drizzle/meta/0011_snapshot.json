@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "687d4f50-5995-4108-b60f-8503f2d931ee",
+  "id": "8df9d761-2404-4619-85a5-ab5c23b490a6",
   "prevId": "54fb2ace-9e16-40d6-bbd9-aaa2865c9cc2",
   "tables": {
     "checkpoints": {
@@ -573,6 +573,15 @@
             "job_id"
           ],
           "isUnique": true
+        },
+        "extraction_proposals_project_recent": {
+          "name": "extraction_proposals_project_recent",
+          "columns": [
+            "project_id",
+            "\"created_at\" DESC",
+            "id"
+          ],
+          "isUnique": false
         }
       },
       "foreignKeys": {
@@ -1309,6 +1318,14 @@
     "columns": {}
   },
   "internal": {
-    "indexes": {}
+    "indexes": {
+      "extraction_proposals_project_recent": {
+        "columns": {
+          "\"created_at\" DESC": {
+            "isExpression": true
+          }
+        }
+      }
+    }
   }
 }

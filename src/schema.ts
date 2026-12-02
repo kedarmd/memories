@@ -106,6 +106,7 @@ export const extractionProposals = sqliteTable('extraction_proposals', {
   createdAt: text('created_at').notNull(),
 }, (table) => [
   uniqueIndex('extraction_proposals_job_unique').on(table.jobId),
+  index('extraction_proposals_project_recent').on(table.projectId, sql`${table.createdAt} DESC`, table.id),
   foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'extraction_proposals_task_project_fk' }).onDelete('cascade'),
   foreignKey({ columns: [table.projectId, table.taskId, table.checkpointId], foreignColumns: [checkpoints.projectId, checkpoints.taskId, checkpoints.id], name: 'extraction_proposals_checkpoint_scope_fk' }).onDelete('cascade'),
   check('extraction_proposals_status_check', sql`${table.status} = 'proposed-unverified'`),
