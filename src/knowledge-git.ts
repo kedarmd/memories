@@ -40,7 +40,7 @@ function git(root: string, args: string[], input?: string): Promise<Buffer> {
       '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
       '-c', 'core.commitGraph=false', ...args,
     ], { cwd: root, env, encoding: 'buffer', timeout: 5_000, maxBuffer: 2_000_000 }, (error, output) => {
-      if (error) reject(new GitReadError(args[0]!, error.signal));
+      if (error) reject(new GitReadError(args[0]!, error.signal ?? null));
       else resolveOutput(output);
     });
     child.stdin?.on('error', () => { /* Process outcome is handled by execFile. */ });
