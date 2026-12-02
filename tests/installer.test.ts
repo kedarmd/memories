@@ -194,3 +194,35 @@ test('reinstall updates a verified managed skill after checkout content changes'
   assert.equal(disable.status, 0, disable.stderr);
   assert.equal(existsSync(join(codex, 'skills/memories-save/SKILL.md')), false);
 });
+
+test('removing managed JSON entries preserves comments adjacent to other entries', t => {
+  const { codex, opencode, run, write } = fixture(t);
+  const result = run('install', 'all', '--capture', '--apply');
+  assert.equal(result.status, 0, result.stderr);
+
+  const ocConfig = join(opencode, 'opencode.json');
+  const hooksConfig = join(codex, 'hooks.json');
+  const mcp = JSON.stringify(parse(readFileSync(ocConfig, 'utf8')).mcp.memories);
+  const hook = JSON.stringify(parse(readFileSync(hooksConfig, 'utf8')).hooks.SessionEnd[0]);
+  const otherHook = { hooks: [{ type: 'command', command: 'other-hook' }] };
+  write(ocConfig, `{"mcp": {
+    "memories": ${mcp} /* Our comment before separator */,
+    // Keep other MCP comment
+    "other": {"enabled": false}
+  }}`);
+  write(hooksConfig, `{"hooks": {"SessionEnd": [
+    ${JSON.stringify(otherHook)} /* Keep prior hook comment */,
+    ${hook} /* Keep final comment */
+  ]}}`);
+
+  const disable = run('disable', 'all', '--apply');
+  assert.equal(disable.status, 0, disable.stderr);
+  const ocAfter = readFileSync(ocConfig, 'utf8');
+  const hooksAfter = readFileSync(hooksConfig, 'utf8');
+  assert.match(ocAfter, /Our comment before separator/);
+  assert.match(ocAfter, /Keep other MCP comment/);
+  assert.match(hooksAfter, /Keep prior hook comment/);
+  assert.match(hooksAfter, /Keep final comment/);
+  assert.deepEqual(parse(ocAfter), { mcp: { other: { enabled: false } } });
+  assert.deepEqual(parse(hooksAfter), { hooks: { SessionEnd: [otherHook] } });
+});

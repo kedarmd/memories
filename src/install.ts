@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { applyEdits, findNodeAtLocation, getNodeValue, modify, parseTree } from 'jsonc-parser';
+import { applyEdits, createScanner, findNodeAtLocation, getNodeValue, modify, parseTree, SyntaxKind } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
 import { z } from 'zod';
 
@@ -73,6 +73,30 @@ function jsonDocument(path: string, content: string) {
 function objectAt(content: string, path: string, keys: string[]) {
   const node = findNodeAtLocation(jsonDocument(path, content), keys);
   return node ? JSON.parse(JSON.stringify(getNodeValue(node))) as unknown : undefined;
+}
+
+function removeJsonEntry(content: string, path: string, keys: (string | number)[]): string {
+  const value = findNodeAtLocation(jsonDocument(path, content), keys);
+  const entry = value?.parent?.type === 'property' ? value.parent : value;
+  const siblings = entry?.parent?.children;
+  if (!entry || !siblings) throw new Error(`Missing managed JSON entry: ${path}`);
+
+  const end = entry.offset + entry.length;
+  const scanner = createScanner(content, true);
+  scanner.setPosition(end);
+  const commaAfter = scanner.scan() === SyntaxKind.CommaToken;
+  const previous = siblings[siblings.indexOf(entry) - 1];
+  if (!commaAfter && previous) {
+    scanner.setPosition(previous.offset + previous.length);
+    if (scanner.scan() !== SyntaxKind.CommaToken) throw new Error(`Missing JSON separator: ${path}`);
+  }
+  if (commaAfter || previous) {
+    const comma = scanner.getTokenOffset();
+    return commaAfter
+      ? content.slice(0, entry.offset) + content.slice(end, comma) + content.slice(comma + 1)
+      : content.slice(0, comma) + content.slice(comma + 1, entry.offset) + content.slice(end);
+  }
+  return content.slice(0, entry.offset) + content.slice(end);
 }
 
 const assetMarker = /\n(?:<!-- memories-managed: ([a-f0-9]{64}) -->|\/\/ memories-managed: ([a-f0-9]{64}))\n$/;
@@ -197,7 +221,7 @@ function installer(args: string[]): void {
       throw new Error(`Conflicting capture hook preserved: ${path}`);
     }
     if (installing && !matches.length) plan(path, { kind: 'file', value: applyEdits(content, modify(content, [...keys, -1], item, { ...jsonOptions, isArrayInsertion: true })) });
-    if (!installing && matches.length) plan(path, { kind: 'file', value: applyEdits(content, modify(content, [...keys, matches[0]!], undefined, jsonOptions)) });
+    if (!installing && matches.length) plan(path, { kind: 'file', value: removeJsonEntry(content, path, [...keys, matches[0]!]) });
   }
 
   function openCodeConfig(): void {
@@ -217,7 +241,10 @@ function installer(args: string[]): void {
     const existing = objectAt(content, path, keys);
     if (existing !== undefined && !isDeepStrictEqual(existing, entry)) throw new Error(`Conflicting MCP entry preserved: ${path}`);
     if (installing === (existing !== undefined)) return;
-    plan(path, { kind: 'file', value: applyEdits(content, modify(content, keys, installing ? entry : undefined, jsonOptions)) });
+    const value = installing
+      ? applyEdits(content, modify(content, keys, entry, jsonOptions))
+      : removeJsonEntry(content, path, keys);
+    plan(path, { kind: 'file', value });
   }
 
   function openCodeCapture(): void {
