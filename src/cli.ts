@@ -18,6 +18,12 @@ Commands:
   checkpoint-update  Save only through the matching active session association
   task-load          Load a bounded packet for an explicit project and task
   task-briefing      Load a compact source-attributed task briefing
+  executor-configure Explicitly authorize the global Codex provider/model and data categories
+  executor-disable   Disable future extraction inference
+  extraction-enqueue Queue extraction for one saved checkpoint
+  extraction-inspect Inspect one scoped extraction job and proposal
+  extraction-retry   Explicitly retry one failed/review-required extraction job
+  extraction-delete Delete the proposal artifact while preserving its checkpoint
 
 Structured JSON is read from --input FILE or stdin and is limited to 128,000 bytes. Each command accepts one JSON object.
 Set MEMORIES_DATA_DIR (or XDG_DATA_HOME) to choose an isolated data root.
@@ -58,17 +64,17 @@ async function run(): Promise<void> {
       stdout.write(help);
       return;
     }
-    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing'].includes(args.command)) {
+    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
-    const input = await readStructuredInput(args.inputFile, stdin);
+    const input = args.command === 'executor-disable' ? {} : await readStructuredInput(args.inputFile, stdin);
     const client = new SharedCoreClient(args.dataDir ?? defaultDataRoot());
     await client.connect();
     let result: unknown;
     const coreIdentity = client.identity;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing', input),
+        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete', input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessStartTime, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import { runExecutorRunner } from './executor.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -33,6 +34,12 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('checkpoint-update'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-briefing'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('executor-configure'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('executor-disable') }).strict(),
+  z.object({ op: z.literal('extraction-enqueue'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('extraction-inspect'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('extraction-retry'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('extraction-delete'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -157,6 +164,8 @@ async function runCore(root: string): Promise<void> {
   const outboundBySocket = new Map<Socket, { bytes: number; responses: Map<string, number> }>();
   let inflight = 0;
   let closing = false;
+  let workerActive = false;
+  let activeRunner: ChildProcess | undefined;
   let idle: ReturnType<typeof setTimeout> | undefined;
   const writePeerStats = () => {
     const file = process.env.MEMORIES_TEST_PEER_STATS_FILE;
@@ -172,10 +181,11 @@ async function runCore(root: string): Promise<void> {
       owner.close(); store.close();
       process.exit(0);
     });
+    if (activeRunner?.pid) { try { process.kill(-activeRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
     for (const client of clients) client.destroy();
   };
   const scheduleIdle = () => {
-    if (closing || clients.size || inflight) return;
+    if (closing || clients.size || inflight || workerActive || store.queuedExtractionExists()) return;
     if (idle) clearTimeout(idle);
     idle = setTimeout(stop, idleMs);
   };
@@ -206,6 +216,39 @@ async function runCore(root: string): Promise<void> {
       scheduleIdle();
     });
   });
+  const queueExtractionWorker = () => {
+    if (closing || workerActive || !store.queuedExtractionExists()) return;
+    workerActive = true;
+    if (idle) clearTimeout(idle);
+    void (async () => {
+      try {
+        while (!closing) {
+          const claimed = store.claimExtraction();
+          if (!claimed) break;
+          const child = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('./cli.ts', import.meta.url)), 'executor-runner', endpoint.root,
+            String(claimed.job.id), claimed.attemptId, String(claimed.job.projectId), String(claimed.job.taskId), String(claimed.job.checkpointId)], { detached: true, stdio: 'ignore', env: process.env });
+          activeRunner = child;
+          if (child.pid) store.setAttemptRunner(claimed.attemptId, child.pid, linuxProcessStartTime(child.pid));
+          await new Promise<void>((resolvePromise) => {
+            child.once('error', () => resolvePromise());
+            child.once('close', () => resolvePromise());
+          });
+          activeRunner = undefined;
+          const state = store.inspectExtraction({ projectId: claimed.job.projectId, taskId: claimed.job.taskId, jobId: claimed.job.id }) as { status?: string } | null;
+          if (state?.status === 'running') store.failExtraction(String(claimed.job.id), claimed.attemptId, 'Executor runner exited before recording an outcome', true);
+        }
+      } catch {
+        if (activeRunner?.pid) { try { process.kill(-activeRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
+      } finally {
+        activeRunner = undefined;
+        workerActive = false;
+        scheduleIdle();
+      }
+    })();
+  };
+  const stopActiveExtractionForConsentChange = () => {
+    if (activeRunner?.pid) { try { process.kill(-activeRunner.pid, 'SIGTERM'); } catch { /* The runner has already exited. */ } }
+  };
   const handle = async (socket: Socket, line: string) => {
     let id = 'invalid';
     inflight++;
@@ -245,10 +288,26 @@ async function runCore(root: string): Promise<void> {
             case 'checkpoint-update': return store.updateCheckpoint(request.input as UpdateCheckpoint);
             case 'task-load': return store.loadTask(request.input as LoadTask);
             case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
+            case 'executor-configure': {
+              const prior = store.executorConfiguration();
+              const configured = store.configureExecutor(request.input);
+              if (prior && prior.consentVersion !== configured.consentVersion) stopActiveExtractionForConsentChange();
+              return configured;
+            }
+            case 'executor-disable': {
+              const disabled = store.disableExecutor();
+              stopActiveExtractionForConsentChange();
+              return disabled;
+            }
+            case 'extraction-enqueue': return store.enqueueExtraction(request.input);
+            case 'extraction-inspect': return store.inspectExtraction(request.input);
+            case 'extraction-retry': return store.retryExtraction(request.input);
+            case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
+      if (request.op === 'extraction-enqueue') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
       if (checkpointWrite && process.env.MEMORIES_TEST_COMMITTED_FILE &&
@@ -279,6 +338,24 @@ async function runCore(root: string): Promise<void> {
     }
   };
 
+  const interruptedPids = store.pendingAttemptPids();
+  for (const runner of interruptedPids) store.terminateOrphanRunner(runner.pid, runner.startTime);
+  const executorLock = new Database(join(endpoint.root, '.memories-executor-lock.sqlite'));
+  executorLock.pragma('busy_timeout = 100');
+  let executorLockHeld = false;
+  try {
+    executorLock.exec('BEGIN IMMEDIATE');
+    executorLockHeld = true;
+    store.recoverExtractionJobs();
+    executorLock.exec('COMMIT');
+    executorLockHeld = false;
+  } catch (error) {
+    if (executorLockHeld) { try { executorLock.exec('ROLLBACK'); } catch { /* lock released on close */ } }
+    executorLock.close(); store.close(); owner.close();
+    throw new Error(`Executor lock is still held by an unconfirmed process; refusing to overlap workers: ${String(error)}`);
+  }
+  executorLock.close();
+
   try { await listen(server, endpoint.socket); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') { owner.close(); store.close(); throw error; }
@@ -295,6 +372,7 @@ async function runCore(root: string): Promise<void> {
   }
   chmodSync(endpoint.socket, 0o600);
   scheduleIdle();
+  queueExtractionWorker();
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
 }
@@ -454,6 +532,7 @@ export class SharedCoreClient {
 }
 
 export async function runCoreMode(args: string[]): Promise<boolean> {
+  if (await runExecutorRunner(args)) return true;
   if (args[0] !== 'core') return false;
   const root = args[1];
   if (!root) throw new Error('Core mode requires a data root');

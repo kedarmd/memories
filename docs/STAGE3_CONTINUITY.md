@@ -12,6 +12,8 @@ Stage 3 adds one explicit session operation to the accepted Stage 1/2 workflow. 
 
 Association is a current pointer. A session ID cannot be reassigned to a different harness identity; the same harness can explicitly switch project/task/workspace. Association changes do not rewrite checkpoint history. There is no automatic capture, task inference, extraction, source verification, or project refresh.
 
+The later explicit extraction queue is documented separately in [Stage 4](STAGE4_EXTRACTION.md). It operates only after a saved checkpoint is selected and does not alter `checkpoint_update` or task briefing behavior.
+
 ## CLI example
 
 From the repository root, set `MEMORIES_DATA_DIR` to a private data root shared by the clients. These commands invoke the checked-out source directly; they do not depend on a globally installed `memories` binary. CLI requests use the shared core, so do not open a second database or write directly to SQLite.

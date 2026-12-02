@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { kill } from 'node:process';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,10 @@ import * as schema from './schema.ts';
 export const MAX_SUMMARY_LENGTH = 2_000;
 export const MAX_DETAILS_LENGTH = 20_000;
 export const MAX_SOURCES = 50;
+export const MAX_EXTRACTION_INPUT_BYTES = 24_000;
+export const MAX_EXTRACTION_OUTPUT_BYTES = 32_000;
+export const MAX_EXTRACTION_ATTEMPTS = 3;
+export const MAX_QUEUED_EXTRACTION_JOBS = 100;
 
 const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const safeText = (max: number) => z.string().trim().min(1).max(max);
@@ -53,6 +58,26 @@ export const associateSessionInput = z.object({
   projectId: idSchema, taskId: idSchema, sessionId: idSchema,
   sessionAgent: safeText(100), workspace: safeText(2_000),
 }).strict();
+export const configureExecutorInput = z.object({
+  provider: z.literal('codex-cli'),
+  model: safeText(120),
+  consentCategories: z.array(z.enum(['checkpoint-text', 'source-reference-metadata', 'repository-source-files'])).min(1).max(3),
+  enabled: z.literal(true),
+}).strict();
+export const enqueueExtractionInput = z.object({ projectId: idSchema, taskId: idSchema, checkpointId: idSchema, idempotencyKey: idSchema }).strict();
+export const inspectExtractionInput = z.object({ projectId: idSchema, taskId: idSchema, jobId: idSchema }).strict();
+export const retryExtractionInput = inspectExtractionInput;
+export const extractionProposalSchema = z.object({
+  checkpointId: idSchema,
+  status: z.literal('proposed-unverified'),
+  claims: z.array(z.object({
+    kind: z.enum(['candidate-claim', 'decision', 'progress', 'constraint', 'failed-attempt', 'next-step', 'uncertainty']),
+    text: z.string().trim().min(1).max(1_500),
+    epistemicStatus: z.enum(['reported', 'observed', 'pending-validation']),
+    sourceReferences: z.array(z.string().max(2_000)).max(MAX_SOURCES),
+  }).strict()).max(40),
+  uncertainties: z.array(z.string().trim().min(1).max(1_000)).max(20),
+}).strict();
 
 export type RegisterProject = z.infer<typeof registerProjectInput>;
 export type CreateTask = z.infer<typeof createTaskInput>;
@@ -61,6 +86,8 @@ export type UpdateCheckpoint = z.infer<typeof updateCheckpointInput>;
 export type LoadTask = z.infer<typeof loadTaskInput>;
 export type LoadTaskBriefing = z.infer<typeof loadTaskBriefingInput>;
 export type AssociateSession = z.infer<typeof associateSessionInput>;
+export type ConfigureExecutor = z.infer<typeof configureExecutorInput>;
+export type ExtractionProposal = z.infer<typeof extractionProposalSchema>;
 
 export type ProjectRecord = RegisterProject & { createdAt: string };
 export type TaskRecord = CreateTask & { createdAt: string };
@@ -105,6 +132,57 @@ export function defaultDataRoot(env: NodeJS.ProcessEnv = process.env): string {
 
 export class DataRootError extends Error {
   readonly code = 'configuration_error';
+}
+
+export function redactExtractionText(value: string): string {
+  return value
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/https?:\/\/[^\s/@:]+:[^\s/@]+@[^\s/]+/gi, '[REDACTED_URL_CREDENTIALS]')
+    .replace(/(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+/gi, '$1[REDACTED_AUTHORIZATION]')
+    .replace(/((?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED_SECRET]');
+}
+
+function redactDiagnostic(value: string): string {
+  return redactExtractionText(value).replace(/(?:\/home\/[^\s:]+|\/tmp\/[^\s:]+)/g, '[LOCAL_PATH]');
+}
+
+function terminateProcessGroup(pid: number): void {
+  const signalRunner = (signal: NodeJS.Signals) => { try { kill(pid, signal); } catch { /* ESRCH means the runner exited. */ } };
+  signalRunner('SIGTERM');
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    try { kill(pid, 0); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }
+    catch { return; }
+  }
+  signalRunner('SIGKILL');
+  const finalDeadline = Date.now() + 2_000;
+  while (Date.now() < finalDeadline) {
+    try { kill(pid, 0); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }
+    catch { return; }
+  }
+  try { kill(pid, 0); throw new Error('Could not confirm orphaned executor runner exited; worker must fail closed'); }
+  catch (error) { if (error instanceof Error && error.message.includes('fail closed')) throw error; }
+}
+
+export function linuxProcessStartTime(pid: number): string | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fieldsAfterCommand = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+    return fieldsAfterCommand[19] ?? null;
+  } catch { return null; }
+}
+
+function removeExtractionTree(path: string): void {
+  try {
+    const info = lstatSync(path);
+    if (info.isDirectory() && !info.isSymbolicLink()) {
+      chmodSync(path, 0o700);
+      for (const entry of readdirSync(path)) removeExtractionTree(join(path, entry));
+    } else if (info.isFile()) chmodSync(path, 0o600);
+  } catch { /* Already absent. */ }
+  rmSync(path, { recursive: true, force: true });
 }
 
 export function ensurePrivateDataRoot(dataRoot: string): string {
@@ -166,6 +244,252 @@ export class MemoriesStore {
     } finally {
       lock.close();
     }
+  }
+
+  configureExecutor(raw: unknown): { provider: 'codex-cli'; model: string; enabled: true; consentCategories: string[]; consentVersion: string } {
+    const input = configureExecutorInput.parse(raw);
+    const categories = [...new Set(input.consentCategories)].sort();
+    const version = createHash('sha256').update(JSON.stringify([input.provider, input.model, categories])).digest('hex');
+    const tx = this.#db.transaction(() => {
+      this.#db.prepare(`INSERT INTO executor_settings (id, provider, model, consent_categories, enabled, updated_at)
+        VALUES (1, ?, ?, ?, 1, ?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, model=excluded.model,
+        consent_categories=excluded.consent_categories, enabled=1, updated_at=excluded.updated_at`)
+        .run(input.provider, input.model, JSON.stringify(categories), timestamp());
+      this.#markConsentStaleJobs(version, 'Provider, model, or data consent changed before execution');
+    });
+    tx.immediate();
+    return { provider: input.provider, model: input.model, enabled: true, consentCategories: categories, consentVersion: version };
+  }
+
+  disableExecutor(): { enabled: false } {
+    const tx = this.#db.transaction(() => {
+      this.#markConsentStaleJobs(null, 'Provider/model consent was disabled; external effects are uncertain');
+      this.#db.prepare('DELETE FROM executor_settings WHERE id = 1').run();
+    });
+    tx.immediate();
+    return { enabled: false };
+  }
+
+  #markConsentStaleJobs(currentVersion: string | null, message: string): void {
+    const stale = currentVersion === null
+      ? this.#db.prepare(`SELECT id FROM extraction_jobs WHERE status IN ('queued','running')`).all() as SqlRow[]
+      : this.#db.prepare(`SELECT id FROM extraction_jobs WHERE status IN ('queued','running') AND consent_version <> ?`).all(currentVersion) as SqlRow[];
+    const now = timestamp();
+    for (const job of stale) {
+      this.#db.prepare(`UPDATE extraction_attempts SET status='review-required', finished_at=?, outcome='uncertain', error=? WHERE job_id=? AND status='running'`)
+        .run(now, message, job.id);
+      this.#db.prepare(`UPDATE extraction_jobs SET status='review-required', last_error=?, updated_at=? WHERE id=? AND status IN ('queued','running')`)
+        .run(message, now, job.id);
+    }
+  }
+
+  executorConfiguration(): { provider: 'codex-cli'; model: string; enabled: true; consentCategories: string[]; consentVersion: string } | null {
+    const row = this.#db.prepare('SELECT provider, model, consent_categories FROM executor_settings WHERE id = 1 AND enabled = 1').get() as SqlRow | undefined;
+    if (!row || row.provider !== 'codex-cli') return null;
+    const categories = JSON.parse(String(row.consent_categories)) as string[];
+    const version = createHash('sha256').update(JSON.stringify(['codex-cli', String(row.model), [...categories].sort()])).digest('hex');
+    return { provider: 'codex-cli', model: String(row.model), enabled: true, consentCategories: categories, consentVersion: version };
+  }
+
+  enqueueExtraction(raw: unknown): Record<string, unknown> {
+    const input = enqueueExtractionInput.parse(raw);
+    const task = this.#db.prepare('SELECT id FROM tasks WHERE id = ? AND project_id = ?').get(input.taskId, input.projectId);
+    if (!task) throw new Error(`Unknown task ${input.taskId} in project ${input.projectId}`);
+    const checkpoint = this.#db.prepare('SELECT id FROM checkpoints WHERE id = ? AND project_id = ? AND task_id = ?')
+      .get(input.checkpointId, input.projectId, input.taskId) as SqlRow | undefined;
+    if (!checkpoint) throw new Error(`Unknown checkpoint ${input.checkpointId} in project/task scope`);
+    const config = this.executorConfiguration();
+    if (!config) throw new Error('Extraction is disabled; explicitly configure provider, model, and data consent first');
+    if (!config.consentCategories.includes('checkpoint-text') || !config.consentCategories.includes('repository-source-files')) throw new Error('Consent must authorize checkpoint text and allowlisted repository source files');
+    const checkpointContent = this.#db.prepare('SELECT summary, details, coverage, sources FROM checkpoints WHERE id=?').get(input.checkpointId) as SqlRow;
+    const selectedSources = config.consentCategories.includes('source-reference-metadata') ? JSON.parse(String(checkpointContent.sources)) as unknown : [];
+    const boundedPayload = JSON.stringify({
+      summary: redactExtractionText(String(checkpointContent.summary)), details: redactExtractionText(String(checkpointContent.details)),
+      coverage: JSON.parse(String(checkpointContent.coverage)) as unknown, sources: selectedSources,
+    });
+    if (Buffer.byteLength(boundedPayload) > MAX_EXTRACTION_INPUT_BYTES) throw new Error(`Redacted checkpoint exceeds ${MAX_EXTRACTION_INPUT_BYTES} input bytes`);
+    const pendingCount = Number((this.#db.prepare(`SELECT count(*) AS count FROM extraction_jobs WHERE status IN ('queued','running')`).get() as SqlRow).count);
+    if (pendingCount >= MAX_QUEUED_EXTRACTION_JOBS) throw new Error(`Extraction queue limit of ${MAX_QUEUED_EXTRACTION_JOBS} pending jobs reached`);
+    const id = `ex_${createHash('sha256').update(`${input.projectId}\0${input.taskId}\0${input.idempotencyKey}`).digest('hex').slice(0, 24)}`;
+    const requestHash = createHash('sha256').update(JSON.stringify([input.projectId, input.taskId, input.checkpointId, config.consentVersion])).digest('hex');
+    const now = timestamp();
+    const insert = this.#db.transaction(() => {
+      const existing = this.#db.prepare('SELECT * FROM extraction_jobs WHERE project_id = ? AND task_id = ? AND idempotency_key = ?')
+        .get(input.projectId, input.taskId, input.idempotencyKey) as SqlRow | undefined;
+      if (existing) {
+        if (existing.request_hash !== requestHash) throw new Error('Extraction idempotency key conflicts with a different checkpoint or consent configuration');
+        return existing;
+      }
+      this.#db.prepare(`INSERT INTO extraction_jobs (id, project_id, task_id, checkpoint_id, idempotency_key, request_hash,
+        status, attempt_count, consent_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`)
+        .run(id, input.projectId, input.taskId, input.checkpointId, input.idempotencyKey, requestHash, config.consentVersion, now, now);
+      return this.#db.prepare('SELECT * FROM extraction_jobs WHERE id = ?').get(id) as SqlRow;
+    });
+    return this.#jobRecord(insert.immediate());
+  }
+
+  getProjectRoot(projectId: string): string | null {
+    const row = this.#db.prepare('SELECT git_root FROM projects WHERE id=?').get(projectId) as SqlRow | undefined;
+    return row?.git_root === null || row?.git_root === undefined ? null : String(row.git_root);
+  }
+
+  deleteExtractionArtifacts(raw: unknown): { deleted: boolean } {
+    const input = inspectExtractionInput.parse(raw);
+    const tx = this.#db.transaction(() => {
+      const job = this.#db.prepare('SELECT id FROM extraction_jobs WHERE id=? AND project_id=? AND task_id=?')
+        .get(input.jobId, input.projectId, input.taskId);
+      if (!job) return { deleted: false };
+      this.#db.prepare('DELETE FROM extraction_proposals WHERE job_id=?').run(input.jobId);
+      return { deleted: true };
+    });
+    return tx.immediate();
+  }
+
+  inspectExtraction(raw: unknown): Record<string, unknown> | null {
+    const input = inspectExtractionInput.parse(raw);
+    const row = this.#db.prepare('SELECT * FROM extraction_jobs WHERE id = ? AND project_id = ? AND task_id = ?')
+      .get(input.jobId, input.projectId, input.taskId) as SqlRow | undefined;
+    if (!row) return null;
+    const attempts = this.#db.prepare(`SELECT id, status, runner_pid AS runnerPid, input_bytes AS inputBytes, output_bytes AS outputBytes,
+      started_at AS startedAt, finished_at AS finishedAt, outcome, error FROM extraction_attempts WHERE job_id = ? ORDER BY started_at, id`).all(input.jobId) as SqlRow[];
+    const proposal = this.#db.prepare(`SELECT id, checkpoint_id AS checkpointId, status, payload, created_at AS createdAt
+      FROM extraction_proposals WHERE job_id = ?`).get(input.jobId) as SqlRow | undefined;
+    return { ...this.#jobRecord(row), attempts, proposal: proposal ? { id: String(proposal.id), checkpointId: String(proposal.checkpointId), status: String(proposal.status), payload: JSON.parse(String(proposal.payload)) as unknown, createdAt: String(proposal.createdAt) } : null };
+  }
+
+  claimExtraction(): { job: Record<string, unknown>; attemptId: string; checkpoint: Record<string, unknown> } | null {
+    const claim = this.#db.transaction(() => {
+      while (true) {
+        const row = this.#db.prepare(`SELECT * FROM extraction_jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`).get() as SqlRow | undefined;
+        if (!row) return null;
+        const attemptCount = Number(row.attempt_count);
+        const currentConsent = this.executorConfiguration();
+        if (!currentConsent || currentConsent.consentVersion !== row.consent_version || !currentConsent.consentCategories.includes('checkpoint-text') || !currentConsent.consentCategories.includes('repository-source-files')) {
+          this.#db.prepare(`UPDATE extraction_jobs SET status='review-required', last_error='Provider/model consent changed or was disabled before execution', updated_at=? WHERE id=?`).run(timestamp(), row.id);
+          continue;
+        }
+        if (attemptCount >= MAX_EXTRACTION_ATTEMPTS) {
+          this.#db.prepare(`UPDATE extraction_jobs SET status='review-required', last_error='Explicit retry limit reached', updated_at=? WHERE id=?`).run(timestamp(), row.id);
+          continue;
+        }
+        const checkpointRow = this.#db.prepare('SELECT * FROM checkpoints WHERE id = ? AND project_id = ? AND task_id = ?')
+          .get(row.checkpoint_id, row.project_id, row.task_id) as SqlRow | undefined;
+        if (!checkpointRow) {
+          this.#db.prepare(`UPDATE extraction_jobs SET status='failed', last_error='Originating checkpoint is missing', updated_at=? WHERE id=?`).run(timestamp(), row.id);
+          continue;
+        }
+        const attemptId = `at_${randomUUID()}`;
+        this.#db.prepare(`UPDATE extraction_jobs SET status='running', attempt_count=attempt_count+1, updated_at=? WHERE id=? AND status='queued'`).run(timestamp(), row.id);
+        this.#db.prepare(`INSERT INTO extraction_attempts (id, job_id, status, started_at) VALUES (?, ?, 'running', ?)`).run(attemptId, row.id, timestamp());
+        return { job: this.#jobRecord({ ...row, status: 'running', attempt_count: attemptCount + 1 }), attemptId, checkpoint: this.#checkpointFromRow(checkpointRow) };
+      }
+    });
+    return claim.immediate();
+  }
+
+  getExtractionCheckpoint(projectId: string, taskId: string, checkpointId: string): CheckpointRecord {
+    const row = this.#db.prepare('SELECT * FROM checkpoints WHERE id=? AND project_id=? AND task_id=?').get(checkpointId, projectId, taskId) as SqlRow | undefined;
+    if (!row) throw new Error('Originating checkpoint is missing from the extraction scope');
+    return this.#checkpointFromRow(row);
+  }
+
+  setAttemptRunner(attemptId: string, pid: number, startTime: string | null): void {
+    this.#db.prepare('UPDATE extraction_attempts SET runner_pid = ?, runner_start_time = ? WHERE id = ? AND status = \'running\'').run(pid, startTime, attemptId);
+  }
+
+  assertExtractionAttemptActive(jobId: string, attemptId: string): void {
+    const row = this.#db.prepare(`SELECT jobs.status AS job_status, attempts.status AS attempt_status
+      FROM extraction_jobs jobs JOIN extraction_attempts attempts ON attempts.job_id=jobs.id
+      WHERE jobs.id=? AND attempts.id=?`).get(jobId, attemptId) as SqlRow | undefined;
+    if (!row || row.job_status !== 'running' || row.attempt_status !== 'running') throw new Error('Extraction attempt is no longer authorized to invoke the provider');
+  }
+
+  completeExtraction(jobId: string, attemptId: string, raw: unknown): void {
+    const proposal = extractionProposalSchema.parse(raw);
+    if (proposal.claims.some((claim) => claim.sourceReferences.length === 0) && proposal.uncertainties.length === 0) {
+      throw new Error('Claims without source references must include an explicit uncertainty');
+    }
+    const tx = this.#db.transaction(() => {
+      const job = this.#db.prepare('SELECT * FROM extraction_jobs WHERE id=?').get(jobId) as SqlRow | undefined;
+      if (!job || job.status !== 'running') throw new Error('Extraction job is no longer running');
+      if (proposal.checkpointId !== job.checkpoint_id) throw new Error('Proposal checkpoint does not match originating checkpoint');
+      const checkpointRow = this.#db.prepare('SELECT sources FROM checkpoints WHERE id=? AND project_id=? AND task_id=?')
+        .get(job.checkpoint_id, job.project_id, job.task_id) as SqlRow | undefined;
+      if (!checkpointRow) throw new Error('Originating checkpoint no longer exists');
+      const allowedRefs = new Set((JSON.parse(String(checkpointRow.sources)) as Array<{ reference: string }>).map((source) => source.reference));
+      for (const claim of proposal.claims) for (const ref of claim.sourceReferences) {
+        if (!allowedRefs.has(ref)) throw new Error(`Unsupported source reference in proposal: ${ref}`);
+      }
+      const id = `prop_${createHash('sha256').update(jobId).digest('hex').slice(0, 24)}`;
+      this.#db.prepare(`INSERT INTO extraction_proposals (id, project_id, task_id, job_id, checkpoint_id, status, payload, created_at)
+        VALUES (?, ?, ?, ?, ?, 'proposed-unverified', ?, ?)`).run(id, job.project_id, job.task_id, jobId, job.checkpoint_id, JSON.stringify(proposal), timestamp());
+      this.#db.prepare(`UPDATE extraction_attempts SET status='completed', finished_at=?, outcome='proposal' WHERE id=? AND job_id=?`).run(timestamp(), attemptId, jobId);
+      this.#db.prepare(`UPDATE extraction_jobs SET status='completed', updated_at=? WHERE id=?`).run(timestamp(), jobId);
+    });
+    tx.immediate();
+  }
+
+  failExtraction(jobId: string, attemptId: string, error: string, reviewRequired = false): void {
+    const message = redactDiagnostic(error).slice(0, 1_000);
+    const status = reviewRequired ? 'review-required' : 'failed';
+    const tx = this.#db.transaction(() => {
+      this.#db.prepare(`UPDATE extraction_attempts SET status=?, finished_at=?, outcome=?, error=? WHERE id=? AND job_id=? AND status='running'`)
+        .run(status, timestamp(), reviewRequired ? 'uncertain' : 'failure', message, attemptId, jobId);
+      this.#db.prepare(`UPDATE extraction_jobs SET status=?, last_error=?, updated_at=? WHERE id=? AND status='running'`)
+        .run(status, message, timestamp(), jobId);
+    });
+    tx.immediate();
+  }
+
+  terminateOrphanRunner(pid: number, startTime: string | null): void {
+    if (!startTime || linuxProcessStartTime(pid) !== startTime) return;
+    terminateProcessGroup(pid);
+  }
+
+  recoverExtractionJobs(): void {
+    const tx = this.#db.transaction(() => {
+      const running = this.#db.prepare(`SELECT id, job_id FROM extraction_attempts WHERE status='running'`).all() as SqlRow[];
+      for (const attempt of running) {
+        removeExtractionTree(join(this.dataRoot, `.memories-extraction-${String(attempt.id)}`));
+        this.#db.prepare(`UPDATE extraction_attempts SET status='review-required', finished_at=?, error='Core stopped while external effects were uncertain' WHERE id=?`).run(timestamp(), attempt.id);
+        this.#db.prepare(`UPDATE extraction_jobs SET status='review-required', last_error='Core stopped while external effects were uncertain', updated_at=? WHERE id=? AND status='running'`).run(timestamp(), attempt.job_id);
+      }
+    });
+    tx.immediate();
+  }
+
+  retryExtraction(raw: unknown): Record<string, unknown> {
+    const input = retryExtractionInput.parse(raw);
+    const tx = this.#db.transaction(() => {
+      const row = this.#db.prepare(`SELECT * FROM extraction_jobs WHERE id=? AND project_id=? AND task_id=?`)
+        .get(input.jobId, input.projectId, input.taskId) as SqlRow | undefined;
+      if (!row) throw new Error('Extraction job not found in project/task scope');
+      if (row.status !== 'failed' && row.status !== 'review-required') throw new Error('Only failed or review-required jobs can be explicitly retried');
+      if (Number(row.attempt_count) >= MAX_EXTRACTION_ATTEMPTS) throw new Error('Extraction retry limit reached; inspect and create a new reviewed request if appropriate');
+      const config = this.executorConfiguration();
+      if (!config || config.consentVersion !== row.consent_version) throw new Error('Provider/model consent is disabled or changed; explicitly reconfigure and enqueue a new request');
+      const pendingCount = Number((this.#db.prepare(`SELECT count(*) AS count FROM extraction_jobs WHERE status IN ('queued','running')`).get() as SqlRow).count);
+      if (pendingCount >= MAX_QUEUED_EXTRACTION_JOBS) throw new Error(`Extraction queue limit of ${MAX_QUEUED_EXTRACTION_JOBS} pending jobs reached`);
+      this.#db.prepare(`UPDATE extraction_jobs SET status='queued', last_error=NULL, updated_at=? WHERE id=?`).run(timestamp(), input.jobId);
+      return this.#db.prepare('SELECT * FROM extraction_jobs WHERE id=?').get(input.jobId) as SqlRow;
+    });
+    return this.#jobRecord(tx.immediate());
+  }
+
+  queuedExtractionExists(): boolean { return Boolean(this.#db.prepare(`SELECT id FROM extraction_jobs WHERE status='queued' LIMIT 1`).get()); }
+
+  pendingAttemptPids(): Array<{ pid: number; startTime: string | null }> {
+    return (this.#db.prepare(`SELECT runner_pid, runner_start_time FROM extraction_attempts WHERE status='running' AND runner_pid IS NOT NULL`).all() as SqlRow[])
+      .map((row) => ({ pid: Number(row.runner_pid), startTime: row.runner_start_time === null ? null : String(row.runner_start_time) }))
+      .filter((runner) => Number.isInteger(runner.pid) && runner.pid > 1);
+  }
+
+  recordAttemptBytes(attemptId: string, inputBytes: number, outputBytes: number): void {
+    this.#db.prepare('UPDATE extraction_attempts SET input_bytes=?, output_bytes=? WHERE id=?').run(inputBytes, outputBytes, attemptId);
+  }
+
+  #jobRecord(row: SqlRow): Record<string, unknown> {
+    return { id: String(row.id), projectId: String(row.project_id), taskId: String(row.task_id), checkpointId: String(row.checkpoint_id), status: String(row.status), attemptCount: Number(row.attempt_count), createdAt: String(row.created_at), updatedAt: String(row.updated_at), ...(row.last_error ? { error: String(row.last_error) } : {}) };
   }
 
   registerProject(raw: unknown): ProjectRecord {

@@ -1,4 +1,5 @@
-import { foreignKey, index, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { foreignKey, index, integer, sqliteTable, text, uniqueIndex, check } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -50,3 +51,68 @@ export const sessionAssociations = sqliteTable('session_associations', {
   foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'session_associations_task_project_fk' }).onDelete('cascade'),
   index('session_associations_scope_task_index').on(table.projectId, table.taskId),
 ]);
+
+export const extractionJobs = sqliteTable('extraction_jobs', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull(),
+  taskId: text('task_id').notNull(),
+  checkpointId: text('checkpoint_id').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  status: text('status', { enum: ['queued', 'running', 'completed', 'failed', 'review-required'] }).notNull(),
+  attemptCount: integer('attempt_count').notNull().default(0),
+  consentVersion: text('consent_version'),
+  lastError: text('last_error'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => [
+  uniqueIndex('extraction_jobs_scope_key_unique').on(table.projectId, table.taskId, table.idempotencyKey),
+  uniqueIndex('extraction_jobs_scope_id_unique').on(table.projectId, table.taskId, table.id),
+  index('extraction_jobs_status_created_index').on(table.status, table.createdAt),
+  foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'extraction_jobs_task_project_fk' }).onDelete('cascade'),
+  foreignKey({ columns: [table.projectId, table.taskId, table.checkpointId], foreignColumns: [checkpoints.projectId, checkpoints.taskId, checkpoints.id], name: 'extraction_jobs_checkpoint_scope_fk' }).onDelete('cascade'),
+  check('extraction_jobs_status_check', sql`${table.status} IN ('queued','running','completed','failed','review-required')`),
+  check('extraction_jobs_attempt_count_check', sql`${table.attemptCount} >= 0 AND ${table.attemptCount} <= 3`),
+]);
+
+export const extractionAttempts = sqliteTable('extraction_attempts', {
+  id: text('id').primaryKey(),
+  jobId: text('job_id').notNull().references(() => extractionJobs.id, { onDelete: 'cascade' }),
+  status: text('status', { enum: ['running', 'completed', 'failed', 'review-required'] }).notNull(),
+  runnerPid: integer('runner_pid'),
+  runnerStartTime: text('runner_start_time'),
+  inputBytes: integer('input_bytes'),
+  outputBytes: integer('output_bytes'),
+  startedAt: text('started_at').notNull(),
+  finishedAt: text('finished_at'),
+  outcome: text('outcome'),
+  error: text('error'),
+}, (table) => [
+  index('extraction_attempts_job_started_index').on(table.jobId, table.startedAt),
+  check('extraction_attempts_status_check', sql`${table.status} IN ('running','completed','failed','review-required')`),
+]);
+
+export const extractionProposals = sqliteTable('extraction_proposals', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull(),
+  taskId: text('task_id').notNull(),
+  jobId: text('job_id').notNull().references(() => extractionJobs.id, { onDelete: 'cascade' }),
+  checkpointId: text('checkpoint_id').notNull(),
+  status: text('status', { enum: ['proposed-unverified'] }).notNull().default('proposed-unverified'),
+  payload: text('payload').notNull(),
+  createdAt: text('created_at').notNull(),
+}, (table) => [
+  uniqueIndex('extraction_proposals_job_unique').on(table.jobId),
+  foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'extraction_proposals_task_project_fk' }).onDelete('cascade'),
+  foreignKey({ columns: [table.projectId, table.taskId, table.checkpointId], foreignColumns: [checkpoints.projectId, checkpoints.taskId, checkpoints.id], name: 'extraction_proposals_checkpoint_scope_fk' }).onDelete('cascade'),
+  check('extraction_proposals_status_check', sql`${table.status} = 'proposed-unverified'`),
+]);
+
+export const executorSettings = sqliteTable('executor_settings', {
+  id: integer('id').primaryKey(),
+  provider: text('provider').notNull(),
+  model: text('model').notNull(),
+  consentCategories: text('consent_categories').notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

@@ -1,0 +1,1 @@
+ALTER TABLE `extraction_attempts` ADD `runner_start_time` text;

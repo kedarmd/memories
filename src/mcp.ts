@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { SharedCoreClient, runCoreMode } from './shared-core.ts';
-import { associateSessionInput, createTaskInput, defaultDataRoot, loadTaskBriefingInput, loadTaskInput, registerProjectInput, saveCheckpointInput, updateCheckpointInput } from './storage.ts';
+import { associateSessionInput, createTaskInput, defaultDataRoot, enqueueExtractionInput, inspectExtractionInput, loadTaskBriefingInput, loadTaskInput, registerProjectInput, retryExtractionInput, saveCheckpointInput, updateCheckpointInput } from './storage.ts';
 import { MAX_MCP_FRAME_BYTES } from './runtime-limits.ts';
 
 const dataDirIndex = process.argv.indexOf('--data-dir');
@@ -13,7 +13,7 @@ const dataRoot = dataDirIndex >= 0 ? process.argv[dataDirIndex + 1] ?? defaultDa
 const core = new SharedCoreClient(dataRoot);
 const server = new McpServer({ name: 'memories', version: '0.2.0' }, { maxToolInputElements: 2_000 });
 
-function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing'): void {
+function addTool(name: string, description: string, schema: z.ZodObject, operation: 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete'): void {
   server.registerTool(name, { description, inputSchema: schema }, async (input, extra) => {
     try {
       const result = await core.call(operation, schema.parse(input), extra.signal);
@@ -34,6 +34,10 @@ addTool('checkpoint_save', 'Persist an attributed checkpoint; saved means durabl
 addTool('checkpoint_update', 'Persist an attributed checkpoint only when this session is actively associated with the same project, task, harness, and workspace.', updateCheckpointInput, 'checkpoint-update');
 addTool('task_load', 'Load up to 20 checkpoints for an explicit project and task.', loadTaskInput, 'task-load');
 addTool('task_briefing', 'Load a deterministic source-attributed briefing for one explicitly associated session, project, and task, bounded to 32,000 checkpoint bytes.', loadTaskBriefingInput, 'task-briefing');
+addTool('extraction_enqueue', 'Queue extraction for one explicitly selected saved checkpoint. This transmits only consented, redacted checkpoint data to the configured global provider; result remains proposed-unverified.', enqueueExtractionInput, 'extraction-enqueue');
+addTool('extraction_inspect', 'Inspect a job, attempts, and any proposed-unverified proposal within its exact project/task scope.', inspectExtractionInput, 'extraction-inspect');
+addTool('extraction_retry', 'Explicitly retry one failed or review-required extraction job after checking current consent.', retryExtractionInput, 'extraction-retry');
+addTool('extraction_delete', 'Delete stored extraction proposal content while retaining the saved checkpoint and job audit status.', inspectExtractionInput, 'extraction-delete');
 server.resource('runtime-identity', 'memories://runtime/identity', async (uri) => ({
   contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(core.identity) }],
 }));
