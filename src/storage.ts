@@ -276,7 +276,7 @@ export class MemoriesStore {
     this.dataRoot = ensurePrivateDataRoot(dataRoot);
     this.databasePath = join(this.dataRoot, 'memories.sqlite');
     this.#db = new Database(this.databasePath);
-    this.knowledge = new KnowledgeStore(this.#db);
+    this.knowledge = new KnowledgeStore(this.#db, redactExtractionText);
     try {
       this.#db.pragma('busy_timeout = 10000');
       this.#db.pragma('foreign_keys = ON');

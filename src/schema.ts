@@ -136,6 +136,7 @@ export const knowledgeSections = sqliteTable('knowledge_sections', {
   category: text('category').notNull(),
   markdown: text('markdown').notNull(),
   citation: text('citation').notNull(),
+  reviewEvidence: text('review_evidence'),
 }, (table) => [uniqueIndex('knowledge_section_scope').on(table.projectId, table.id)]);
 
 export const refreshJobs = sqliteTable('refresh_jobs', {
@@ -145,6 +146,8 @@ export const refreshJobs = sqliteTable('refresh_jobs', {
   revision: integer('revision').notNull(),
   commit: text('commit_id'),
   baseJob: text('base_job'),
+  providerConsent: text('provider_consent'),
+  providerProposal: text('provider_proposal'),
   status: text('status').notNull(),
   attempts: integer('attempts').notNull().default(0),
   snapshot: text('snapshot'),
@@ -175,8 +178,24 @@ export const refreshAttempts = sqliteTable('refresh_attempts', {
   startedAt: text('started_at').notNull(),
   finishedAt: text('finished_at'),
   error: text('error'),
+  runnerId: text('runner_id'),
+  runnerPid: integer('runner_pid'),
+  runnerStartTime: text('runner_start_time'),
+  runnerActive: integer('runner_active').notNull().default(0),
+  manifest: text('manifest'),
+  providerStartedAt: text('provider_started_at'),
+  inputBytes: integer('input_bytes'),
+  outputBytes: integer('output_bytes'),
 }, (table) => [
+  uniqueIndex('refresh_runner_id').on(table.runnerId),
   uniqueIndex('refresh_attempt_scope').on(table.jobId, table.ordinal),
   check('refresh_attempt_ordinal_check', sql`${table.ordinal} BETWEEN 1 AND 3`),
   check('refresh_attempt_status_check', sql`${table.status} IN ('running','completed','failed','review-required')`),
 ]);
+
+export const refreshProviderSettings = sqliteTable('refresh_provider_settings', {
+  projectId: text('project_id').primaryKey().notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  model: text('model').notNull(),
+  categories: text('categories').notNull(),
+  version: text('version').notNull(),
+});

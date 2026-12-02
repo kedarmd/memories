@@ -15,6 +15,7 @@ export const resolveKnowledgeReview = projectScope.extend({
   reviewId: id,
   resolution: z.enum(['dismiss', 'accept']),
   rationale: z.string().trim().min(1).max(1000),
+  reviewer: z.string().trim().min(1).max(120).optional(),
 });
 
 export type GitCitation = { commit: string; path: string; blob: string };
@@ -39,7 +40,10 @@ export const requestRefresh = projectScope.extend({ mode: z.enum(['local', 'prov
 export const configureRefreshProvider = projectScope.extend({
   provider: z.literal('codex-cli'),
   model: z.string().trim().min(1).max(160),
-  consentCategories: z.tuple([z.literal('pinned-repository-source')]),
+  consentCategories: z.union([
+    z.tuple([z.literal('pinned-repository-source')]),
+    z.tuple([z.literal('pinned-repository-source'), z.literal('historical-decision-proposals')]),
+  ]),
 });
 
 export const refreshCitation = z.object({
@@ -81,5 +85,5 @@ export type RefreshProviderWork = {
   model: string;
   consentVersion: string;
   paths: GitCitation[];
-  decisions: Array<{ proposalId: string; paths: string[] }>;
+  decisions: Array<{ proposalId: string; paths: string[]; text?: string }>;
 };

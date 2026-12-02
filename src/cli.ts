@@ -31,6 +31,8 @@ Commands:
   extraction-delete Delete the proposal artifact while preserving its checkpoint
 
   refresh-configure  Explicitly select a registered project's local primary branch
+  refresh-provider-configure Grant scoped provider model and pinned-source consent
+  refresh-provider-disable Revoke scoped provider refresh consent
   refresh-enqueue    Pin and queue a local read-only Git refresh
   refresh-inspect    Read scoped status, evidence and review
   refresh-retry      Explicitly retry a failed refresh
@@ -77,7 +79,7 @@ async function run(): Promise<void> {
       stdout.write(help);
       return;
     }
-    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
+    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     const input = args.command === 'executor-disable' ? {} : await readStructuredInput(args.inputFile, stdin);
@@ -87,7 +89,7 @@ async function run(): Promise<void> {
     const coreIdentity = client.identity;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', input),
+        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

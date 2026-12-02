@@ -17,7 +17,7 @@ const SECTION_STOP_WORDS = new Set([
 
 type Primary = { branch: string; verified_branch: string | null; verified_commit: string | null };
 type SectionRow = {
-  id: string; category: KnowledgeSection['category']; markdown: string; citation: string; lexical: number;
+  id: string; category: KnowledgeSection['category']; markdown: string; citation: string; review_evidence: string | null; lexical: number;
 };
 type CheckpointRow = {
   id: string; summary: string; details: string; coverage: string; sources: string;
@@ -53,12 +53,13 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
     const terms = queryTerms(input.query);
     const sectionMatch = terms.filter((term) => !SECTION_STOP_WORDS.has(term)).map((term) => `"${term}"`).join(' OR ');
     const sectionRows = sectionMatch ? db.prepare(`
-      SELECT s.id, s.category, s.markdown, s.citation, bm25(knowledge_fts) AS lexical
+      SELECT s.id, s.category, s.markdown, s.citation, s.review_evidence, bm25(knowledge_fts) AS lexical
       FROM knowledge_fts JOIN knowledge_sections s
         ON s.project_id=knowledge_fts.project_id AND s.id=knowledge_fts.section_id
       WHERE knowledge_fts MATCH ? AND s.project_id=?
+        AND (s.review_evidence IS NULL OR json_extract(s.citation,'$.commit')=?)
       ORDER BY lexical, s.id LIMIT 24
-    `).all(sectionMatch, input.projectId) as SectionRow[] : [];
+    `).all(sectionMatch, input.projectId, freshness === 'at-observed-primary' ? currentPrimaryCommit : null) as SectionRow[] : [];
 
     const match = terms.map((term) => `"${term}"`).join(' OR ');
     const checkpointRows = match && input.taskId ? db.prepare(`
@@ -76,10 +77,11 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
     `).all(match, input.projectId, input.taskId, input.history ? 1 : 0) as CheckpointRow[] : [];
 
     const ranked = [
-      ...sectionRows.map(({ lexical, ...row }) => {
+      ...sectionRows.map(({ lexical, review_evidence, ...row }) => {
         const citation = JSON.parse(row.citation) as GitCitation;
         return { lexical, item: {
-          kind: 'project-section' as const, ...row, documentId: row.category, citation, verification: 'git-tree' as const,
+          kind: 'project-section' as const, ...row, documentId: row.category, citation, verification: review_evidence ? 'human-review' as const : 'git-tree' as const,
+          reviewEvidence: review_evidence ? JSON.parse(review_evidence) as unknown : null,
           freshness: citation.commit === primary?.verified_commit ? freshness : 'citation-commit-mismatch',
         } };
       }),

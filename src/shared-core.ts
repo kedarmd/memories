@@ -40,6 +40,8 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('extraction-inspect'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('extraction-retry'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('extraction-delete'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-provider-configure'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('refresh-provider-disable'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('refresh-configure'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('refresh-enqueue'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('refresh-inspect'), input: z.unknown() }).strict(),
@@ -197,6 +199,7 @@ async function runCore(root: string): Promise<void> {
   let workerActive = false;
   let workerUnsafe = false;
   let activeRunner: ChildProcess | undefined;
+  let activeRunnerScope: { refreshProjectId?: string; attemptId: string } | undefined;
   let activeRunnerStartTime: string | null = null;
   let serverClosed = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -257,23 +260,35 @@ async function runCore(root: string): Promise<void> {
     if (idle) clearTimeout(idle);
     void (async () => {
       try {
+        let preferRefresh: boolean = true;
         while (!closing) {
-          const refreshed = store.knowledge.queued() && await store.knowledge.runNext();
-          if (closing) break;
-          const claimed = store.claimExtraction();
-          if (!claimed) {
-            if (refreshed) continue;
+          let claimed: ReturnType<MemoriesStore['claimExtraction']> = preferRefresh ? null : store.claimExtraction();
+          const refreshed = !claimed && store.knowledge.queued() && await store.knowledge.runNext();
+          const refresh = typeof refreshed === 'object' ? refreshed : null;
+          if (!refresh && !claimed && !closing) claimed = store.claimExtraction();
+          if (!refresh && !claimed) {
+            if (refreshed && !closing) continue;
             break;
           }
+          preferRefresh = !refresh;
+          const jobId = refresh?.jobId ?? String(claimed!.job.id);
+          const projectId = refresh?.projectId ?? String(claimed!.job.projectId);
+          const attemptId = refresh?.attemptId ?? claimed!.attemptId;
+          const runnerArgs = refresh ? ['refresh', 'refresh'] : [String(claimed!.job.taskId), String(claimed!.job.checkpointId)];
+          const fail = (message: string, uncertain = false) => refresh
+            ? store.knowledge.failProvider(jobId, attemptId, message, uncertain)
+            : store.failExtraction(jobId, attemptId, message, uncertain);
+          if (closing && refresh) { fail('Core is shutting down'); break; }
           let child: ChildProcess;
           try {
             child = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('./cli.ts', import.meta.url)), 'executor-runner', endpoint.root,
-              String(claimed.job.id), claimed.attemptId, String(claimed.job.projectId), String(claimed.job.taskId), String(claimed.job.checkpointId)], { detached: true, stdio: 'ignore', env: process.env });
+              jobId, attemptId, projectId, ...runnerArgs], { detached: true, stdio: 'ignore', env: process.env });
           } catch (error) {
-            store.failExtraction(String(claimed.job.id), claimed.attemptId, error instanceof Error ? error.message : 'Could not start executor runner');
+            fail(error instanceof Error ? error.message : 'Could not start executor runner');
             continue;
           }
           activeRunner = child;
+          activeRunnerScope = refresh ? { refreshProjectId: projectId, attemptId } : { attemptId };
           const runnerPid = child.pid;
           const runnerStartTime = runnerPid ? linuxProcessIdentity(runnerPid) : null;
           activeRunnerStartTime = runnerStartTime;
@@ -284,11 +299,14 @@ async function runCore(root: string): Promise<void> {
           if (!runnerPid || !runnerStartTime) {
             child.kill('SIGKILL');
             await runnerClosed;
-            store.failExtraction(String(claimed.job.id), claimed.attemptId, 'Could not establish executor runner identity before provider invocation');
-            activeRunner = undefined; activeRunnerStartTime = null;
+            fail('Could not establish executor runner identity before provider invocation');
+            activeRunner = undefined; activeRunnerStartTime = null; activeRunnerScope = undefined;
             continue;
           }
-          try { store.setAttemptRunner(claimed.attemptId, runnerPid, runnerStartTime); }
+          try {
+            if (refresh) store.knowledge.setRunner(attemptId, runnerPid, runnerStartTime);
+            else store.setAttemptRunner(attemptId, runnerPid, runnerStartTime);
+          }
           catch (error) {
             try { process.kill(-runnerPid, 'SIGTERM'); } catch { /* Runner may already have exited. */ }
             await runnerClosed;
@@ -296,8 +314,8 @@ async function runCore(root: string): Promise<void> {
               try { store.terminateOrphanRunner(runnerPid, runnerStartTime); }
               catch { workerUnsafe = true; throw error; }
             }
-            store.failExtraction(String(claimed.job.id), claimed.attemptId, 'Could not persist executor ownership before provider invocation');
-            activeRunner = undefined; activeRunnerStartTime = null;
+            fail('Could not persist executor ownership before provider invocation');
+            activeRunner = undefined; activeRunnerStartTime = null; activeRunnerScope = undefined;
             continue;
           }
           await runnerClosed;
@@ -305,12 +323,15 @@ async function runCore(root: string): Promise<void> {
             try { store.terminateOrphanRunner(runnerPid, runnerStartTime); }
             catch (error) { workerUnsafe = true; throw error; }
           }
-          try { store.cleanupAttemptArtifacts(claimed.attemptId); }
+          try { store.cleanupAttemptArtifacts(attemptId); }
           catch (error) { workerUnsafe = true; throw error; }
-          store.clearAttemptRunner(claimed.attemptId);
-          activeRunner = undefined; activeRunnerStartTime = null;
-          const state = store.inspectExtraction({ projectId: claimed.job.projectId, taskId: claimed.job.taskId, jobId: claimed.job.id }) as { status?: string } | null;
-          if (state?.status === 'running') store.failExtraction(String(claimed.job.id), claimed.attemptId, 'Executor runner exited before recording an outcome', true);
+          if (refresh) store.knowledge.clearRunner(attemptId);
+          else store.clearAttemptRunner(attemptId);
+          activeRunner = undefined; activeRunnerStartTime = null; activeRunnerScope = undefined;
+          const state = refresh
+            ? store.knowledge.inspectJob({ projectId, jobId })
+            : store.inspectExtraction({ projectId, taskId: claimed!.job.taskId, jobId });
+          if (state?.status === 'running') fail('Executor runner exited before recording an outcome', true);
         }
       } catch (error) {
         if (activeRunner?.pid) {
@@ -326,7 +347,7 @@ async function runCore(root: string): Promise<void> {
                 if (!(await waitForProcessGroupExit(pid, 2_000))) throw new Error('Executor process group did not terminate');
               }
             } else store.terminateOrphanRunner(pid, startTime);
-            activeRunner = undefined; activeRunnerStartTime = null;
+            activeRunner = undefined; activeRunnerStartTime = null; activeRunnerScope = undefined;
           } catch { workerUnsafe = true; }
         }
         void error;
@@ -337,9 +358,10 @@ async function runCore(root: string): Promise<void> {
       }
     })();
   };
-  const stopActiveExtractionForConsentChange = async () => {
-    if (!activeRunner?.pid) return;
+  const stopActiveExecutorForConsentChange = async (refreshProjectId?: string) => {
+    if (!activeRunner?.pid || !activeRunnerScope || activeRunnerScope.refreshProjectId !== refreshProjectId) return;
     const pid = activeRunner.pid;
+    if (refreshProjectId && store.knowledge.runnerMatches(activeRunnerScope.attemptId, pid)) return;
     const startTime = activeRunnerStartTime;
     if (!startTime) { workerUnsafe = true; throw new Error('Active executor identity is unavailable; refusing consent revocation without confirmed cleanup'); }
     try {
@@ -383,6 +405,7 @@ async function runCore(root: string): Promise<void> {
       if (request.op !== 'identity' && Number.isFinite(delay) && delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(delay, 5_000)));
       if (cancelled.delete(id)) throw Object.assign(new Error('Request cancelled before operation commit'), { code: 'cancelled' });
       let revokeActiveExecutor = false;
+      let revokeRefreshProjectId: string | undefined;
       const result = await Effect.runPromise(Effect.tryPromise({
         try: async () => {
           switch (request.op) {
@@ -418,10 +441,26 @@ async function runCore(root: string): Promise<void> {
               return store.retryExtraction(request.input);
             }
             case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
-            case 'refresh-configure': return store.knowledge.configure(request.input);
-            case 'refresh-enqueue': return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id));
+            case 'refresh-provider-configure': return withInvocationGate(endpoint.root, () => {
+              const configured = store.knowledge.configureProvider(request.input);
+              if (configured.changed) revokeRefreshProjectId = configured.projectId;
+              return configured;
+            });
+            case 'refresh-provider-disable': return withInvocationGate(endpoint.root, () => {
+              const disabled = store.knowledge.disableProvider(request.input);
+              revokeRefreshProjectId = disabled.projectId;
+              return disabled;
+            });
+            case 'refresh-configure': return withInvocationGate(endpoint.root, () => store.knowledge.configure(request.input));
+            case 'refresh-enqueue': {
+              if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
+              return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id));
+            }
             case 'refresh-inspect': return store.knowledge.inspectJob(request.input);
-            case 'refresh-retry': return store.knowledge.retry(request.input, () => closing || cancelled.has(id));
+            case 'refresh-retry': {
+              if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
+              return store.knowledge.retry(request.input, () => closing || cancelled.has(id));
+            }
             case 'knowledge-inspect': return store.knowledge.inspect(request.input);
             case 'knowledge-search': return store.knowledge.search(request.input);
             case 'knowledge-review': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
@@ -429,7 +468,7 @@ async function runCore(root: string): Promise<void> {
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
-      if (revokeActiveExecutor) await stopActiveExtractionForConsentChange();
+      if (revokeActiveExecutor || revokeRefreshProjectId) await stopActiveExecutorForConsentChange(revokeRefreshProjectId);
       if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
@@ -462,7 +501,7 @@ async function runCore(root: string): Promise<void> {
     }
   };
 
-  const interruptedPids = store.pendingAttemptPids();
+  const interruptedPids = [...store.pendingAttemptPids(), ...store.knowledge.pendingRunners()];
   for (const runner of interruptedPids) store.terminateOrphanRunner(runner.pid, runner.startTime);
   const executorLock = new Database(join(endpoint.root, '.memories-executor-lock.sqlite'));
   executorLock.pragma('busy_timeout = 100');
@@ -471,7 +510,7 @@ async function runCore(root: string): Promise<void> {
     executorLock.exec('BEGIN IMMEDIATE');
     executorLockHeld = true;
     store.recoverExtractionJobs();
-    store.knowledge.recover();
+    store.knowledge.recover((attemptId) => store.cleanupAttemptArtifacts(attemptId));
     executorLock.exec('COMMIT');
     executorLockHeld = false;
   } catch (error) {

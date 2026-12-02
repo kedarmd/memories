@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -144,6 +144,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const proposal = await terminal(candidate);
   assert.equal(proposal.status, 'review-required', JSON.stringify(proposal));
   assert.equal(proposal.providerProposal?.status, 'proposed-unverified');
+  assert.equal((await enqueue()).jobId, candidate.jobId, 'same-pin pending proposals do not call the provider again');
   assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), { commit: first, blob, mode: 'valid' });
   assert.ok(proposal.attempts.some(({ manifest }) => manifest?.includes(blob)), 'manifest is available after the runner exits');
   assert.doesNotMatch(JSON.stringify(proposal.attempts), /fixturePinnedBilling|fixtureSyntheticToken123456/);
@@ -157,6 +158,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const accepted = JSON.stringify(await client.call('knowledge-search', query));
   assert.match(accepted, /Invoice lifecycle uses the billing gateway/);
   assert.match(accepted, /human-review/);
+  assert.equal((await enqueue()).jobId, candidate.jobId, 'same-pin reviewed proposals do not call the provider again');
 
   // Start from a different commit after accepting the initial provider result.
   writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = false;\nconst api_key = "${secret}";\n`);
@@ -247,4 +249,9 @@ writeFileSync(output,JSON.stringify(proposal));
     }
     return undefined;
   }, 'orphaned provider process cleanup');
+
+  const moved = `${repo}-moved`;
+  renameSync(repo, moved);
+  symlinkSync(moved, repo, 'dir');
+  await assert.rejects(enqueue(), /canonical|identity|consent/i);
 });

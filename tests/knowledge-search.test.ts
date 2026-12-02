@@ -13,14 +13,14 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
       INSERT INTO tasks VALUES ('mine','payments'), ('mine','shipping'), ('other','private');
       CREATE TABLE knowledge_projects(project_id TEXT, branch TEXT, verified_branch TEXT, verified_commit TEXT);
       INSERT INTO knowledge_projects VALUES ('mine','main','main','pinned');
-      CREATE TABLE knowledge_sections(project_id TEXT, id TEXT, category TEXT, markdown TEXT, citation TEXT);
+      CREATE TABLE knowledge_sections(project_id TEXT, id TEXT, category TEXT, markdown TEXT, citation TEXT, review_evidence TEXT);
       CREATE VIRTUAL TABLE knowledge_fts USING fts5(project_id UNINDEXED, section_id UNINDEXED, markdown, tokenize='porter unicode61');
       CREATE TABLE checkpoints(id TEXT, project_id TEXT, task_id TEXT, status TEXT, summary TEXT, details TEXT, coverage TEXT, sources TEXT, created_at TEXT);
       CREATE VIRTUAL TABLE knowledge_task_fts USING fts5(checkpoint_id UNINDEXED, summary, details, tokenize='porter unicode61');
     `);
     const addSection = (project: string, id: string, markdown: string, commit = 'pinned') => {
       const citation = JSON.stringify({ commit, path: 'src/payments.ts', blob: 'fixture-blob' });
-      db.prepare('INSERT INTO knowledge_sections VALUES (?, ?, ?, ?, ?)').run(project, id, 'modules', markdown, citation);
+      db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation) VALUES (?, ?, ?, ?, ?)').run(project, id, 'modules', markdown, citation);
       db.prepare('INSERT INTO knowledge_fts VALUES (?, ?, ?)').run(project, id, markdown);
     };
     addSection('mine', 'refund', 'Payment refunds are settled through the card ledger.');
@@ -60,6 +60,12 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'Where can I find the tracked source commit?' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'observed' }).matches, []);
     assert.throws(() => searchKnowledge(db, { ...request, taskId: 'private' }), /scope/);
+    addSection('mine', 'reviewed', 'Invoice settlement window.');
+    db.prepare("UPDATE knowledge_sections SET review_evidence=? WHERE id='reviewed'").run('{"method":"human-review"}');
+    const reviewedQuery = { projectId: 'mine', query: 'invoice window' };
+    assert.equal(searchKnowledge(db, reviewedQuery, 'pinned').matches[0]?.verification, 'human-review');
+    assert.deepEqual(searchKnowledge(db, reviewedQuery, 'moved').matches, []);
+    assert.deepEqual(searchKnowledge(db, reviewedQuery, null).matches, []);
 
     db.prepare("UPDATE knowledge_projects SET branch='trunk'").run();
     assert.equal(searchKnowledge(db, request, 'pinned').freshness, 'primary-branch-changed');
@@ -75,13 +81,13 @@ test('knowledge search limits result count and context bytes', () => {
       CREATE TABLE projects(id TEXT PRIMARY KEY);
       INSERT INTO projects VALUES ('mine');
       CREATE TABLE knowledge_projects(project_id TEXT, branch TEXT, verified_branch TEXT, verified_commit TEXT);
-      CREATE TABLE knowledge_sections(project_id TEXT, id TEXT, category TEXT, markdown TEXT, citation TEXT);
+      CREATE TABLE knowledge_sections(project_id TEXT, id TEXT, category TEXT, markdown TEXT, citation TEXT, review_evidence TEXT);
       CREATE VIRTUAL TABLE knowledge_fts USING fts5(project_id UNINDEXED, section_id UNINDEXED, markdown);
     `);
     for (let index = 0; index < 25; index += 1) {
       const id = String(index);
       const markdown = `refund ${'é'.repeat(900)} ${id}`;
-      db.prepare('INSERT INTO knowledge_sections VALUES (?, ?, ?, ?, ?)').run('mine', id, 'modules', markdown, '{}');
+      db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation) VALUES (?, ?, ?, ?, ?)').run('mine', id, 'modules', markdown, '{}');
       db.prepare('INSERT INTO knowledge_fts VALUES (?, ?, ?)').run('mine', id, markdown);
     }
     const result = searchKnowledge(db, { projectId: 'mine', query: 'refund' });

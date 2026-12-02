@@ -85,6 +85,13 @@
       "when": 1796237691886,
       "tag": "0011_certain_shinko_yamashiro",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796239853994,
+      "tag": "0012_amazing_spencer_smythe",
+      "breakpoints": true
     }
   ]
 }

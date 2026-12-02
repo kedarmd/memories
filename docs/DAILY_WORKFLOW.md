@@ -74,13 +74,29 @@ printf '%s\n' '{"projectId":"example"}' | memories knowledge-inspect
 printf '%s\n' '{"projectId":"example","query":"card refunds"}' | memories knowledge-search
 ```
 
-Copy `jobId` from the enqueue response. Poll explicitly while the job is queued or running. A complete refresh publishes a project snapshot at the pinned local commit. Refresh reads committed Git evidence locally and makes no provider call. Source citations identify the commit, path, and blob. Git tree verification establishes the identity of that evidence. A changed path cited by a recent historical decision proposal can require review. The proposal remains historical and unverified. Interpret behavioral claims with the cited source and its stated limitations.
+Copy `jobId` from the enqueue response. Poll explicitly while the job is queued or running. A complete refresh publishes a project snapshot at the pinned local commit. The default local mode reads committed Git evidence without a provider call. Source citations identify the commit, path, and blob. Git tree verification establishes the identity of that evidence. A changed path cited by a recent historical decision proposal can require review. The proposal remains historical and unverified. Interpret behavioral claims with the cited source and its stated limitations.
 
 Inspect a section by passing its `sectionId` with the project ID to `knowledge-inspect`. A failed refresh can be retried explicitly with `refresh-retry` and the same scoped job ID. A review-required refresh retains the prior current snapshot. Page through proposed sections or replacement citations with the returned `nextOffset`, then use `knowledge-review` with `projectId`, `reviewId`, `resolution` (`accept` or `dismiss`), and a written `rationale`. Acceptance requires complete evidence and the still-current pinned ref. Dismissal records `dismissed`, clears the proposed sections and retains the resolved review record for inspection.
 
 Start and resume use the task objective to search the project's current sections. Search is lexical and uses shared terms and stems, so narrow domain words from a file name or project vocabulary often work best. Results include freshness at the observed local ref. A moved or unavailable ref calls for checking the source before relying on the snapshot. An empty result means the query found no eligible lexical matches.
 
 Supply `taskId` to include the latest saved checkpoint from that exact task when it matches. Set `history` to `true` to include matching older checkpoints for that task. Treat their content and citations as caller-reported. Use `task-briefing` for continuation without project search, and `task-load` for a bounded chronological packet. Checkpoint saves and compaction remain explicit.
+
+### Provider-backed technical proposals
+
+Use an absolute canonical worktree path when registering the project. After the developer approves the exact project, model, and categories, explicitly grant refresh consent and request provider mode:
+
+```sh
+printf '%s\n' '{"projectId":"example","provider":"codex-cli","model":"APPROVED_MODEL","consentCategories":["pinned-repository-source"]}' | memories refresh-provider-configure
+printf '%s\n' '{"projectId":"example","mode":"provider"}' | memories refresh-enqueue
+printf '%s\n' '{"projectId":"example","jobId":"JOB_ID"}' | memories refresh-inspect
+```
+
+The existing headless executor sends bounded redacted excerpts from the pinned commit. The attempt manifest records supplied paths, blob IDs, line ranges, hashes, and omissions. Incremental provider input focuses on changed supported files. Enable `historical-decision-proposals` as the second consent category only if the developer also approves sending brief reported decision text associated with supplied file evidence. Ordinary checkpoint text, session history, and working files stay outside the input. Best-effort redaction and bounded sampling still require choosing an appropriate repository for provider use.
+
+Inspect the output as `proposed-unverified`. Citation validation checks the supplied evidence identity and line bounds. A human reviewer verifies technical claims against the pinned source, then accepts with `reviewer` and `rationale` or dismisses the proposal. Accepted sections identify the reviewer and cited ranges. Search excludes reviewed sections when their pinned commit is stale, and section inspection remains available with a freshness label. Semantic observations flag potential conflicts for consideration and leave the historical decision intact, even when technical sections are accepted. Model sampling and cross-file dependency limits can leave relevant semantics uncovered.
+
+Revoke with `refresh-provider-disable` and `projectId`. A revoked or uncertain attempt cannot publish. Use explicit local mode for the deterministic workflow at any time. Provider failures never switch modes automatically.
 
 ## Optional lifecycle capture
 
