@@ -33,6 +33,14 @@ const checkpointArgs = {
   sources: [{ reference: 'synthetic.ts', kind: 'file', note: 'not independently verified' }],
 };
 const saved = resultValue(await client.callTool({ name: 'checkpoint_save', arguments: checkpointArgs }));
+const updated = resultValue(await client.callTool({ name: 'checkpoint_update', arguments: {
+  ...checkpointArgs, dedupeKey: 'association-aware-update', summary: `updated-${role}`,
+  sessionAgent: role === 'one' ? 'codex' : 'opencode', workspace: `/synthetic/${role}`,
+} }));
+const wrongAssociationUpdate = await client.callTool({ name: 'checkpoint_update', arguments: {
+  ...checkpointArgs, taskId: role === 'one' ? 'task-two' : 'task-one', dedupeKey: 'wrong-active-task',
+  sessionAgent: role === 'one' ? 'codex' : 'opencode', workspace: `/synthetic/${role}`,
+} });
 const retryArgs = { ...checkpointArgs, summary: `changed-${role}`, details: 'retry payload must not replace original' };
 const retried = resultValue(await client.callTool({ name: 'checkpoint_save', arguments: retryArgs }));
 const packet = resultValue(await client.callTool({ name: 'task_load', arguments: { projectId, taskId } }));
@@ -60,4 +68,4 @@ try { unknownRejected = Boolean((await client.callTool({ name: 'not_a_memories_o
 
 await new Promise((resolve) => setTimeout(resolve, 600));
 await client.close();
-process.stdout.write(`${JSON.stringify({ serverInfo: client.getServerVersion(), serverCapabilities: client.getServerCapabilities(), names, project, task, association, saved, retried, packet, briefing, wrongScope, unassociatedBriefingRejected: Boolean(unassociatedBriefing.isError), sharedSaved, sharedPacket, identity, invalidRejected, oversizedRejected, unknownRejected })}\n`);
+process.stdout.write(`${JSON.stringify({ serverInfo: client.getServerVersion(), serverCapabilities: client.getServerCapabilities(), names, project, task, association, saved, updated, wrongAssociationUpdateRejected: Boolean(wrongAssociationUpdate.isError), retried, packet, briefing, wrongScope, unassociatedBriefingRejected: Boolean(unassociatedBriefing.isError), sharedSaved, sharedPacket, identity, invalidRejected, oversizedRejected, unknownRejected })}\n`);

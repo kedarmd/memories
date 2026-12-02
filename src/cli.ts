@@ -15,6 +15,7 @@ Commands:
   task-create        Create or reuse a task by project and objective
   session-associate  Explicitly associate or switch a session to one task
   checkpoint-save    Save an attributed checkpoint (returns status: saved after commit)
+  checkpoint-update  Save only through the matching active session association
   task-load          Load a bounded packet for an explicit project and task
   task-briefing      Load a compact source-attributed task briefing
 
@@ -57,7 +58,7 @@ async function run(): Promise<void> {
       stdout.write(help);
       return;
     }
-    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'task-load', 'task-briefing'].includes(args.command)) {
+    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     const input = await readStructuredInput(args.inputFile, stdin);
@@ -67,7 +68,7 @@ async function run(): Promise<void> {
     const coreIdentity = client.identity;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(args.command as 'register-project' | 'task-create' | 'checkpoint-save' | 'task-load', input),
+        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing', input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

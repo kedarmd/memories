@@ -128,9 +128,11 @@ type McpClientReport = {
   unknownRejected: boolean;
   wrongScope: unknown;
   unassociatedBriefingRejected: boolean;
+  wrongAssociationUpdateRejected: boolean;
   packet: { checkpoints: Array<{ summary: string }> };
   briefing: { checkpoints: Array<{ summary: string; sources: Array<{ reference: string; verification: string }> }>; session: { sessionId: string; sessionAgent: string }; omittedCheckpointCount: number; truncated: boolean; limitations: string[] };
   saved: SavedCheckpoint;
+  updated: SavedCheckpoint;
   association: { projectId: string; taskId: string; sessionId: string; sessionAgent: string; workspace: string };
   retried: SavedCheckpoint;
   sharedSaved: SavedCheckpoint;
@@ -202,7 +204,7 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.deepEqual(a.serverInfo, { name: 'memories', version: '0.2.0' });
     assert.ok(a.serverCapabilities?.tools);
     assert.ok(a.serverCapabilities?.resources);
-    assert.deepEqual(a.names, ['checkpoint_save', 'register_project', 'session_associate', 'task_briefing', 'task_create', 'task_load']);
+    assert.deepEqual(a.names, ['checkpoint_save', 'checkpoint_update', 'register_project', 'session_associate', 'task_briefing', 'task_create', 'task_load']);
     assert.equal(a.identity.coreId, b.identity.coreId);
     assert.equal(a.identity.pid, b.identity.pid);
     assert.equal(a.identity.pid, cliBody.coreIdentity.pid);
@@ -216,14 +218,17 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     assert.equal(b.wrongScope, null);
     assert.equal(a.unassociatedBriefingRejected, true);
     assert.equal(b.unassociatedBriefingRejected, true);
-    assert.equal(a.packet.checkpoints[0]?.summary, 'summary-one');
-    assert.equal(a.briefing.checkpoints[0]?.summary, 'summary-one');
+    assert.equal(a.wrongAssociationUpdateRejected, true);
+    assert.equal(a.updated.status, 'saved');
+    assert.equal(a.updated.summary, 'updated-one');
+    assert.ok(a.packet.checkpoints.some((checkpoint) => checkpoint.summary === 'summary-one'));
+    assert.ok(a.briefing.checkpoints.some((checkpoint) => checkpoint.summary === 'summary-one'));
     assert.equal(a.briefing.truncated, false);
     assert.equal(a.briefing.session.sessionId, 'session-one');
     assert.equal(a.briefing.session.sessionAgent, 'codex');
-    assert.deepEqual(a.briefing.checkpoints[0]?.sources.map(({ reference, verification }) => [reference, verification]), [['synthetic.ts', 'unverified']]);
+    assert.ok(a.briefing.checkpoints.some((checkpoint) => checkpoint.sources.some(({ reference, verification }) => reference === 'synthetic.ts' && verification === 'unverified')));
     assert.match(a.briefing.limitations.join(' '), /not been independently verified/);
-    assert.equal(b.packet.checkpoints[0]?.summary, 'summary-two');
+    assert.ok(b.packet.checkpoints.some((checkpoint) => checkpoint.summary === 'summary-two'));
     assert.equal(a.retried.summary, 'summary-one');
     assert.equal(b.retried.summary, 'summary-two');
     assert.equal(a.sharedSaved.id, b.sharedSaved.id);
@@ -251,11 +256,12 @@ test('independent official MCP clients and CLI share a cold-start core and Stage
     const loadedSaved = JSON.parse(restartTwo.stdout) as { result: { checkpoints: Array<{ summary: string }> } };
     assert.equal(loadedLegacy.result.checkpoints[0]?.id, legacyReceipt.id);
     assert.equal(loadedLegacy.result.checkpoints[0]?.summary, 'Stage 1 durable receipt');
-    assert.equal(loadedSaved.result.checkpoints[0]?.summary, 'summary-one');
+    assert.ok(loadedSaved.result.checkpoints.some((checkpoint) => checkpoint.summary === 'summary-one'));
+    assert.ok(loadedSaved.result.checkpoints.some((checkpoint) => checkpoint.summary === 'updated-one'));
 
     const restartStore = new MemoriesStore(root);
     const durableAfterCoreRestart = restartStore.loadTask({ projectId: 'project-two', taskId: 'task-two' });
-    assert.equal(durableAfterCoreRestart?.checkpoints[0]?.summary, 'summary-two');
+    assert.ok(durableAfterCoreRestart?.checkpoints.some((checkpoint) => checkpoint.summary === 'summary-two'));
     restartStore.close();
   } finally {
     if (keeper) { try { await keeper.close(); } catch { /* already disconnected */ } }
