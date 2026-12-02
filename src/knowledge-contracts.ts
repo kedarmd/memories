@@ -33,3 +33,53 @@ export type GitSnapshot = {
   notes: string[];
   sections: KnowledgeSection[];
 };
+
+export const requestRefresh = projectScope.extend({ mode: z.enum(['local', 'provider']).optional() });
+
+export const configureRefreshProvider = projectScope.extend({
+  provider: z.literal('codex-cli'),
+  model: z.string().trim().min(1).max(160),
+  consentCategories: z.tuple([z.literal('pinned-repository-source')]),
+});
+
+export const refreshCitation = z.object({
+  path: z.string().min(1).max(300),
+  blob: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+}).strict();
+
+export const refreshProposal = z.object({
+  status: z.literal('proposed-unverified'),
+  sections: z.array(z.object({
+    title: z.string().trim().min(1).max(120),
+    category: z.enum(['architecture', 'modules', 'conventions', 'integrations', 'business']),
+    markdown: z.string().trim().min(1).max(1600),
+    citations: z.array(refreshCitation).min(1).max(5),
+  }).strict()).max(12),
+  observations: z.array(z.object({
+    proposalId: id,
+    explanation: z.string().trim().min(1).max(1000),
+    citations: z.array(refreshCitation).min(1).max(5),
+  }).strict()).max(10),
+  uncertainties: z.array(z.string().trim().min(1).max(500)).max(10),
+}).strict();
+
+export type RefreshProposal = z.infer<typeof refreshProposal>;
+export type RefreshSource = { path: string; blob: string; startLine: number; endLine: number; text: string };
+export type RefreshEvidence = {
+  commit: string;
+  sources: RefreshSource[];
+  omissions: string[];
+};
+export type RefreshProviderWork = {
+  jobId: string;
+  attemptId: string;
+  projectId: string;
+  commit: string;
+  root: string;
+  model: string;
+  consentVersion: string;
+  paths: GitCitation[];
+  decisions: Array<{ proposalId: string; paths: string[] }>;
+};
