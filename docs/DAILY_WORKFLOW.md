@@ -56,7 +56,7 @@ The portable compact flow saves a continuation checkpoint, confirms it appears i
 
 | Symptom | What to do |
 | --- | --- |
-| `scope_error` for an unknown project, task, or mismatched association | Check the IDs and workspace, then explicitly associate the session with the intended task. |
+| Error message names an unknown project, task, or mismatched association | Check the IDs and workspace, then explicitly associate the session with the intended task. |
 | Manual save returns no `saved` receipt | Check the briefing and retry the original payload with the same dedupe key. A committed retry returns the existing record. |
 | Lifecycle save is unconfirmed | Look for the attributed lifecycle checkpoint in the briefing. Save manually if the checkpoint is absent and you need a receipt now. |
 
