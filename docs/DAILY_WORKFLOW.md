@@ -80,7 +80,7 @@ memories capture-discard < session.json
 
 ## Reproduce the cross-agent handoff
 
-Use a disposable worktree of Memories, an isolated data directory, and a non-sensitive task. Obtain permission for the exact foreground providers, models and data before running either harness. The trial used the configured Codex model and OpenCode `opencode/deepseek-v4.1-flash-free`. Extraction consent is a separate setting.
+Use a disposable worktree of Memories, an isolated data directory, and a non-sensitive task. Obtain permission for the exact foreground providers, models and data before running either harness. The trial used OpenCode `opencode/deepseek-v4.1-flash-free` and invoked Codex without a model override. The ephemeral Codex events did not identify the resolved model. Extraction consent is a separate setting.
 
 1. Set `MEMORIES_DATA_DIR` to a new private app directory. Preview and apply `bin/memories install all --capture` with temporary `HOME`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Check that the same invocation previews no further change. Keep the temporary configuration and CLI on the trial's search paths.
 2. In Codex, use `memories-start` for a guide audit and clarify its task identity instructions. Run the focused association and checkpoint tests from `tests/storage.test.ts`. Use `memories-save` and `memories-compact`. Include one concrete remaining docs task in the checkpoint. Verify both receipts and check that the compact skill confirms its receipt in a briefing. A Codex session without MCP can use the isolated launcher directly with the same data root.
