@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'jsonc-parser';
 
-const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume'];
+const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume', 'memories-refresh'];
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'memories-installer-'));

@@ -36,7 +36,7 @@ On OpenCode v2.3.0, a cold automation server may report zero MCP servers before 
 | Prepare a continuation | `memories-compact` | The active task to checkpoint |
 | Continue in a fresh session | `memories-resume` | The exact project and task IDs from the handoff |
 
-In Codex, mention a skill as `$memories-start`. In OpenCode, ask it to use the `memories-start` skill. The other three skills follow the same pattern.
+In Codex, mention a skill as `$memories-start`. In OpenCode, ask it to use the `memories-start` skill. The other skills follow the same pattern.
 
 ### Identity and task switching
 
@@ -59,6 +59,28 @@ The portable compact flow saves a continuation checkpoint, confirms it appears i
 | Error message names an unknown project, task, or mismatched association | Check the IDs and workspace, then explicitly associate the session with the intended task. |
 | Manual save returns no `saved` receipt | Check the briefing and retry the original payload with the same dedupe key. A committed retry returns the existing record. |
 | Lifecycle save is unconfirmed | Look for the attributed lifecycle checkpoint in the briefing. Save manually if the checkpoint is absent and you need a receipt now. |
+
+## Refresh and search project knowledge
+
+Install or update the managed skills, then ask for `memories-refresh` with the registered project ID. When configuring for the first time, supply the intended local primary branch. The branch selects evidence and has no effect on task or session identity.
+
+The equivalent CLI workflow uses JSON on standard input. Replace the example IDs and branch with the values for your installation.
+
+```sh
+printf '%s\n' '{"projectId":"example","branch":"main"}' | memories refresh-configure
+printf '%s\n' '{"projectId":"example"}' | memories refresh-enqueue
+printf '%s\n' '{"projectId":"example","jobId":"JOB_ID"}' | memories refresh-inspect
+printf '%s\n' '{"projectId":"example"}' | memories knowledge-inspect
+printf '%s\n' '{"projectId":"example","query":"card refunds"}' | memories knowledge-search
+```
+
+Copy `jobId` from the enqueue response. Poll explicitly while the job is queued or running. A complete refresh publishes a project snapshot at the pinned local commit. Refresh reads committed Git evidence locally and makes no provider call. Source citations identify the commit, path, and blob. Git tree verification establishes the identity of that evidence. Interpret behavioral claims with the cited source and its stated limitations.
+
+Inspect a section by passing its `sectionId` with the project ID to `knowledge-inspect`. A failed refresh can be retried explicitly with `refresh-retry` and the same scoped job ID. A review-required refresh retains the prior current snapshot. Inspect the proposed evidence, then use `knowledge-review` with `projectId`, `reviewId`, `resolution` (`accept` or `dismiss`), and a written `rationale`. Acceptance requires complete evidence and the still-current pinned ref. Dismissal retains the review record.
+
+Start and resume use the task objective to search the project's current sections. Search is lexical and uses shared terms and stems, so narrow domain words from a file name or project vocabulary often work best. Results include freshness at the observed local ref. A moved or unavailable ref calls for checking the source before relying on the snapshot. An empty result means the query found no eligible lexical matches.
+
+Supply `taskId` to include the latest saved checkpoint from that exact task when it matches. Set `history` to `true` to include matching older checkpoints for that task. Treat their content and citations as caller-reported. Use `task-briefing` for continuation without project search, and `task-load` for a bounded chronological packet. Checkpoint saves and compaction remain explicit.
 
 ## Optional lifecycle capture
 
