@@ -14,7 +14,7 @@ bin/memories install all --apply
 
 Use `codex` or `opencode` in place of `all` to install for one harness. Review the paths in the preview before applying, then restart the configured harnesses. The launcher at `~/.local/bin/memories` uses this checkout. Keep the checkout available and add `~/.local/bin` to your shell's path.
 
-If you pass `--data-dir DIR` during installation, export `MEMORIES_DATA_DIR=DIR` when using the CLI so it connects to the same core as MCP. Use the same data root when removing the managed entries.
+If you pass `--data-dir DIR` during installation, the installed launcher remembers that root for CLI and capture commands when `MEMORIES_DATA_DIR` is unset. An explicit `MEMORIES_DATA_DIR` still overrides the installed default. Disable and uninstall read the recorded root from `~/.local/bin/memories-install.json`, so use the same home and configuration environment used during installation.
 
 ```sh
 memories disable opencode
@@ -23,7 +23,7 @@ memories uninstall
 memories uninstall --apply
 ```
 
-Disable removes the selected harness integration and leaves the CLI available. Uninstall removes both integrations and the launcher. Both preserve the data root and checkpoint history. The installer treats an exact match for its OpenCode MCP entry or Codex hook as managed, including if you originally placed it there by hand. Preview removal to see the affected files. If an I/O error interrupts installation after some files were updated, correct the error and repeat the command. Existing symlinked configuration paths and multiple OpenCode global configuration files need manual setup.
+Disable removes the selected harness integration and leaves the CLI available. Uninstall removes both integrations and the launcher. Both preserve the data root and checkpoint history. The installer records which exact MCP, hook, skill, and launcher entries it created. Exact pre-existing entries remain user-owned and survive disable or uninstall. A conflicting launcher or modified managed asset stops the operation for review. If an I/O error interrupts a multi-file apply, some created entries may remain without ownership recorded. Inspect the preview and configuration before retrying or removing those entries. Existing symlinked configuration paths and multiple OpenCode global configuration files need manual setup.
 
 On OpenCode v2.3.0, a cold automation server may report zero MCP servers before its config plugin starts. From the project directory, query `opencode api --server "$OC_URL" GET /api/plugin --param "directory=$PWD"` and retry `opencode mcp list --server "$OC_URL"` once `opencode.config.mcp` is active. For a local trial, use the [password-protected loopback setup](STAGE3_CONTINUITY.md#real-codex-to-opencode-walkthrough).
 

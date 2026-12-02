@@ -228,12 +228,17 @@ test('removing managed JSON entries preserves comments adjacent to other entries
   assert.deepEqual(parse(hooksAfter), { hooks: { Stop: [otherHook] } });
 });
 
-test('pre-existing exact integrations remain user-owned and non-default root reaches installed commands', t => {
+test('pre-existing exact integrations remain user-owned and installed commands share the selected root', t => {
   const { home, codex, opencode, data, launcher, installRoot, write } = fixture(t);
-  const run = (...args: string[]) => spawnSync(launcher, args, {
-    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, 'xdg') },
-    encoding: 'utf8',
-  });
+  const configHome = dirname(opencode);
+  const cleanEnv = {
+    PATH: process.env.PATH,
+    HOME: home,
+    CODEX_HOME: codex,
+    XDG_CONFIG_HOME: configHome,
+    XDG_DATA_HOME: join(home, 'xdg'),
+  };
+  const run = (...args: string[]) => spawnSync(launcher, args, { env: cleanEnv, encoding: 'utf8' });
   const cli = join(home, '.local/bin/memories');
   const codexConfig = join(codex, 'config.toml');
   const ocConfig = join(opencode, 'opencode.json');
@@ -246,33 +251,54 @@ test('pre-existing exact integrations remain user-owned and non-default root rea
   write(ocConfig, JSON.stringify({ mcp: { memories: mcpEntry } }));
   write(codexConfig, '# Existing config\n');
   write(hooks, JSON.stringify({ hooks: { Stop: [hookEntry] } }));
-  write(cli, '#!/bin/sh\nexit 0\n', 0o755);
+  mkdirSync(dirname(cli), { recursive: true });
+  symlinkSync(launcher, cli);
 
-  const conflict = run('install', 'all', '--capture', '--data-dir', data, '--apply');
-  assert.equal(conflict.status, 1, 'conflicting launcher must be preserved without adoption');
-  assert.match(conflict.stderr, /Conflicting/);
-
-  rmSync(cli);
   const install = run('install', 'all', '--capture', '--data-dir', data, '--apply');
   assert.equal(install.status, 0, install.stderr);
+  assert.equal(readlinkSync(cli), launcher);
   assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
   assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
 
   const project = { id: 'custom-root-project', name: 'Custom root test' };
   const registered = spawnSync(cli, ['register-project'], {
     input: JSON.stringify(project),
-    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, 'xdg') },
+    env: cleanEnv,
     encoding: 'utf8',
   });
   assert.equal(registered.status, 0, registered.stderr);
   assert.ok(existsSync(join(data, 'memories.sqlite')));
   assert.equal(existsSync(join(home, '.local/share/memories/memories.sqlite')), false);
 
+  const captureStage = spawnSync(cli, ['capture-stage'], {
+    input: JSON.stringify({
+      projectId: 'custom-root-project',
+      taskId: 'missing-task',
+      sessionId: 'native-session',
+      sessionAgent: 'codex',
+      workspace: installRoot,
+      approved: true,
+      summary: 'Bounded fixture check',
+      details: '',
+      coverage: { status: 'partial', notes: '' },
+      sources: [],
+    }),
+    env: cleanEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(captureStage.status, 1);
+  assert.match(captureStage.stderr, /scope|association/i);
+  assert.equal(existsSync(join(data, 'capture-drafts')), false);
+
+  const configuredMcp = parse(readFileSync(ocConfig, 'utf8')).mcp.memories;
+  assert.deepEqual(configuredMcp.command, [launcher, 'mcp', '--data-dir', data]);
+
   const disable = run('disable', 'all', '--capture', '--apply');
   assert.equal(disable.status, 0, disable.stderr);
   assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
   assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
-  const uninstall = run('uninstall', '--data-dir', data, '--apply');
+
+  const uninstall = run('uninstall', '--apply');
   assert.equal(uninstall.status, 0, uninstall.stderr);
   assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
   assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
