@@ -59,12 +59,12 @@ if (!source || !source.text.includes('fixturePinnedBilling') || !source.text.inc
 if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
 const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
-const signalPath=${JSON.stringify(received)};
-writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode, ...(mode==='crash' ? {pid:process.pid} : {})}));
-renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'forged' && input.decisions.length) process.exit(12);
 const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringify(decisionProposalId)});
 if (mode === 'semantic' && (!decision || !decision.text.includes(${JSON.stringify(decisionText)}))) process.exit(13);
+const signalPath=${JSON.stringify(received)};
+writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode, ...(mode==='crash' ? {pid:process.pid} : {})}));
+renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
@@ -183,6 +183,9 @@ writeFileSync(output,JSON.stringify(proposal));
   } finally { db.close(); }
   writeFileSync(behavior, 'forged');
   const forged = await terminal(await enqueue());
+  assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), {
+    commit: git('rev-parse', 'HEAD'), blob: git('rev-parse', 'HEAD:billing.ts'), mode: 'forged',
+  }, 'the source-only request reached the fixture without the seeded historical proposal');
   assert.equal(forged.status, 'review-required', JSON.stringify(forged));
   assert.ok(!forged.providerProposal, 'out-of-manifest lines never become a stored proposal');
   const beforeRevoke = JSON.stringify(await client.call('knowledge-inspect', scope));
