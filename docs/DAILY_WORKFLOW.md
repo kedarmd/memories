@@ -1,0 +1,114 @@
+# Linux daily workflow
+
+Memories runs a shared core on demand. Codex and OpenCode can use the same database through the Memories MCP server. The default data root is `~/.local/share/memories`, with the [standard data-root overrides](STAGE1_CLI.md#data-location).
+
+## Set up
+
+From a stable checkout with Node.js 22 or newer, preview and apply the installation.
+
+```sh
+npm ci
+bin/memories install all
+bin/memories install all --apply
+```
+
+Use `codex` or `opencode` in place of `all` to install for one harness. Review the paths in the preview before applying, then restart the configured harnesses. The launcher at `~/.local/bin/memories` uses this checkout. Keep the checkout available and add `~/.local/bin` to your shell's path.
+
+If you pass `--data-dir DIR` during installation, the installed launcher remembers that root for CLI and capture commands when `MEMORIES_DATA_DIR` is unset. An explicit `MEMORIES_DATA_DIR` still overrides the installed default. Disable and uninstall read the recorded root from `~/.local/bin/memories-install.json`, so use the same home and configuration environment used during installation.
+
+```sh
+memories disable opencode
+memories disable opencode --apply
+memories uninstall
+memories uninstall --apply
+```
+
+Disable removes the selected harness integration and leaves the CLI available. Uninstall removes both integrations and the launcher. Both preserve the data root and checkpoint history. The installer records which exact MCP, hook, skill, and launcher entries it created. Exact pre-existing entries remain user-owned and survive disable or uninstall. A conflicting launcher or modified managed asset stops the operation for review. If an I/O error interrupts a multi-file apply, some created entries may remain without ownership recorded. Inspect the preview and configuration before retrying or removing those entries. Existing symlinked configuration paths and multiple OpenCode global configuration files need manual setup.
+
+On OpenCode v2.3.0, a cold automation server may report zero MCP servers before its config plugin starts. From the project directory, query `opencode api --server "$OC_URL" GET /api/plugin --param "directory=$PWD"` and retry `opencode mcp list --server "$OC_URL"` once `opencode.config.mcp` is active. For a local trial, use the [password-protected loopback setup](STAGE3_CONTINUITY.md#real-codex-to-opencode-walkthrough).
+
+## Start, save, compact, and resume
+
+| Goal | Skill | What you supply |
+| --- | --- | --- |
+| Start or associate a task | `memories-start` | Project, task objective or existing task ID |
+| Save progress | `memories-save` | Any decisions, blockers or next steps missing from the active conversation |
+| Prepare a continuation | `memories-compact` | The active task to checkpoint |
+| Continue in a fresh session | `memories-resume` | The exact project and task IDs from the handoff |
+
+In Codex, mention a skill as `$memories-start`. In OpenCode, ask it to use the `memories-start` skill. The other three skills follow the same pattern.
+
+### Identity and task switching
+
+Memories identifies a task by its project and task IDs. Changing Git branches leaves the session's task association in place. When creating a task, use the ID returned by Memories. Repeating an objective in the same project can return an existing task ID.
+
+A session has one active association. It records the project ID, task ID, session ID, harness, and absolute workspace path. Use the native session ID when available and accepted. For manual saves, the start skill can create a local alias and reuse it for the session.
+
+Save after meaningful progress and before switching away from a task. To switch tasks in the same session, run `memories-start` with the destination project and task IDs. Check the confirmed association before saving new work. The result includes the previous task ID when switching and the previous project ID when changing projects. New checkpoints use the active association. Earlier checkpoints retain their original attribution.
+
+To continue the same task in another harness, open a fresh session in the checkout and invoke `memories-resume` with the exact project and task IDs from the handoff. The fresh session gets its own association and a bounded briefing. Check the briefing's coverage and truncation fields, and verify relevant claims against source before acting on them.
+
+For MCP connectivity or skill discovery problems, the [continuity CLI](STAGE3_CONTINUITY.md#cli-example) uses the same database and association checks. Use `checkpoint-update` for a session-attributed manual save. Retry an uncertain receipt with the original dedupe key. The checkpoint is saved only once the core returns a saved receipt. Extraction uses a [separate explicit action and consent](STAGE4_EXTRACTION.md#consent-and-configuration).
+
+The portable compact flow saves a continuation checkpoint, confirms it appears in a scoped briefing, and gives you the project and task IDs for a fresh session. Keep the current session open if either operation fails.
+
+### Troubleshooting scope and receipts
+
+| Symptom | What to do |
+| --- | --- |
+| Error message names an unknown project, task, or mismatched association | Check the IDs and workspace, then explicitly associate the session with the intended task. |
+| Manual save returns no `saved` receipt | Check the briefing and retry the original payload with the same dedupe key. A committed retry returns the existing record. |
+| Lifecycle save is unconfirmed | Look for the attributed lifecycle checkpoint in the briefing. Save manually if the checkpoint is absent and you need a receipt now. |
+
+## Optional lifecycle capture
+
+Preview `memories install all --capture` and repeat it with `--apply` to install lifecycle adapters. Review and trust the Codex hook through the harness before relying on it. Use `memories disable all --capture --apply` to remove the adapters while keeping MCP and the skills.
+
+Manual save works with a native session ID or a local alias. Lifecycle capture requires the native session ID and an exact match with an explicitly associated task, harness, and workspace. It uses only the checkpoint fields you approve for staging. Keep confidential content out of drafts and out of checkpoints you plan to load into a provider-backed session.
+
+Stage a draft by supplying the [checkpoint update fields](STAGE3_CONTINUITY.md#cli-example) without `dedupeKey` and with `"approved": true`. Use the same data root as the harness integration.
+
+```sh
+memories capture-stage < draft.json
+```
+
+A staged draft is pending. Use the manual save skill when you need a receipt before closing, when a lifecycle event is missed, or when the session uses an alias. Capture is local and does not enqueue extraction. Repeated delivery of the same draft returns the original checkpoint. Drafts remain in the private data root after delivery or adapter removal. To delete a draft, supply its `sessionId` and `sessionAgent` to the discard command. Discard affects future deliveries. A delivery that already read the draft may finish. If a save is unconfirmed, check the task briefing before saving manually.
+
+```sh
+memories capture-discard < session.json
+```
+
+## Reproduce the cross-agent handoff
+
+Use a disposable worktree of Memories, an isolated data directory, and a non-sensitive task. Obtain permission for the exact foreground providers, models and data before running either harness. The trial used OpenCode `opencode/deepseek-v4.1-flash-free` and invoked Codex without a model override. The ephemeral Codex events did not identify the resolved model. Extraction consent is a separate setting.
+
+1. Set `MEMORIES_DATA_DIR` to a new private app directory. Preview and apply `bin/memories install all --capture` with temporary `HOME`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Check that the same invocation previews no further change. Keep the temporary configuration and CLI on the trial's search paths.
+2. In Codex, use `memories-start` for a guide audit and clarify its task identity instructions. Run the focused association and checkpoint tests from `tests/storage.test.ts`. Use `memories-save` and `memories-compact`. Include one concrete remaining docs task in the checkpoint. Verify both receipts and check that the compact skill confirms its receipt in a briefing. A Codex session without MCP can use the isolated launcher directly with the same data root.
+3. Start a password-protected OpenCode loopback server with the temporary XDG paths. Query its plugin list for the worktree and confirm that MCP lists `memories connected`. Start a fresh session with `opencode run --server "$OC_URL" --format json --model opencode/deepseek-v4.1-flash-free` and request `memories-resume` with only the task IDs and the current workspace/session identity. Verify that its actual MCP briefing returns the Codex continuation receipt. Ask it to verify source, perform the remaining guide edit, save, and prepare a fresh continuation.
+4. For lifecycle coverage, pass the native session ID to the start/resume skill. Stage an approved, distinct draft while that session is active. Let the harness emit the event itself, then inspect a new `memories task-load` request scoped to the same task. The stored lifecycle checkpoint should be partial, unverified and attributed to that native session. Check that a different task returns no unrelated progress.
+5. Remove the temporary harness configuration with `memories uninstall --apply` using the same environment. Verify the data root and receipts survive. Keep any raw logs private and publish only the trial results and reproducible commands.
+
+## Verified coverage
+
+| Harness | Native trigger | Captured evidence | Coverage limits |
+| --- | --- | --- | --- |
+| Codex CLI 0.172.0 | `Stop` after a completed turn | An isolated native run with a local SSE fixture staged a draft against the real `thread.started` ID. A fresh CLI briefing found one partial checkpoint after the turn. | The model fixture issued no remote call. Hook trust is required. Headless output did not surface the hook's receipt, so inspect the briefing. `SessionEnd` had a 3-second runtime cap and did not confirm a cold-core save. |
+| OpenCode 2.3.0 | `session.execution.succeeded` while the server remains running | A live successful turn in the trial emitted the event without a workspace. A scoped session lookup found the workspace, and a fresh CLI load confirmed the staged draft was delivered. | Standalone exit can race an asynchronous delivery. Use the manual save if the server exits or the receipt is absent. |
+| Both | Explicit save and portable compact | The real handoff saved two Codex and two OpenCode receipts, including one compact continuation from each harness. | Native compaction completion, interruptions, crashes and full transcript coverage were outside the verified adapter paths. Save manually before discarding context. |
+
+The trial used Linux x86-64 and Node.js 24.21.0. Codex loaded the installed skill assets and used the installed CLI fallback when its project-local MCP config was skipped in the untrusted checkout. It clarified task identity and switching, passed the two focused storage assertions, and saved a continuation whose next step was a troubleshooting table. OpenCode's new session loaded the resume skill and received that continuation over MCP. It verified the CLI behavior from source, added the table, passed the same focused assertions, and confirmed both its explicit save and compact receipts in a scoped briefing. That briefing reported no truncation or omitted checkpoints. OpenCode also read the briefing through the installed CLI.
+
+The first OpenCode turn staged a draft, but the initial plugin needed a workspace lookup for that event version. A follow-up successful native turn on the same server-session data, with that lookup enabled, delivered the draft. A fresh load found five checkpoints in total across the two agent sessions. All five were partial and unverified. The trial used only guide and test material. It did not measure productivity against a control. No extraction was enqueued, and the isolated configuration left the user's existing agent setup untouched.
+
+Run the settings and capture checks without a model:
+
+```sh
+node --experimental-strip-types --test-concurrency=1 --test tests/capture.test.ts tests/installer.test.ts
+node --experimental-strip-types --test --test-isolation=none \
+  --test-name-pattern='session association is explicit|association-aware checkpoint updates' tests/storage.test.ts
+npm run check
+npm run build
+npm run db:check
+npm test
+git diff --check
+```
