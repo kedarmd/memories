@@ -39,7 +39,7 @@ function git(root: string, args: string[], input?: string): Promise<Buffer> {
     const child = execFile('git', [
       '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
       '-c', 'core.commitGraph=false', ...args,
-    ], { cwd: root, env, encoding: 'buffer', timeout: 5_000, maxBuffer: 2_000_000 }, (error, output) => {
+    ], { cwd: root, env, encoding: 'buffer', timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 2_000_000 }, (error, output) => {
       if (error) reject(new GitReadError(args[0]!, error.signal ?? null));
       else resolveOutput(output);
     });
@@ -162,7 +162,9 @@ function observations(path: string, source: string): string[] {
   for (const [index, line] of source.split(/\r?\n/u).entries()) {
     const label = (headings ? /^#{1,4}\s+([^#]{1,100})$/u : declaration).exec(line)?.[1];
     if (label && !/(?:secret|token|password|credential|api.key)\s*[:=]/iu.test(label)) {
-      results.push(`- Line ${index + 1} · ${escaped(label.trim())}`);
+      const words = headings ? label : label.replace(/([a-z\d])([A-Z])/gu, '$1 $2').replace(/([A-Z])([A-Z][a-z])/gu, '$1 $2').replace(/_/gu, ' ');
+      const vocabulary = words === label ? '' : ` · ${escaped(words.toLowerCase())}`;
+      results.push(`- ${escaped(label.trim())}${vocabulary} (line ${index + 1})`);
       if (results.length === 6) break;
     }
   }
@@ -255,8 +257,7 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
     const lines = source === undefined ? [] : observations(path, source);
     const markdown = [
       `### ${escaped(path)}`,
-      'Tracked source at the cited Git commit.',
-      ...(lines.length ? ['\nLexical observations from the committed file:', ...lines] : []),
+      ...(lines.length ? ['', ...lines] : []),
     ].join('\n');
     sections.set(path, {
       id: `section_${createHash('sha256').update(path).digest('hex').slice(0, 24)}`,
