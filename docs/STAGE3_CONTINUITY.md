@@ -7,8 +7,8 @@ Stage 3 adds one explicit session operation to the accepted Stage 1/2 workflow. 
 1. Register or reuse the project with `register_project` / `memories register-project`.
 2. Create or reuse a task under that project with `task_create` / `memories task-create`. Supply the intended objective directly. Branch and directory names do not identify a task.
 3. Associate the current session explicitly with `session_associate` / `memories session-associate`. Supply the harness name and either its available native session ID or a clearly labeled local alias. Session IDs are unique within the installation. Repeating the operation with another task or project is an explicit switch; the response includes the previous task and, when applicable, project ID.
-4. Save a Stage 3 checkpoint with `checkpoint_update` / `checkpoint-update`. It requires the associated `sessionId` and verifies the current project, task, harness, and workspace in the same immediate SQLite transaction as the write. New writes to an inactive or mismatched association fail. A retry for an already saved `(project, task, dedupeKey)` returns the original record even after that session switches tasks. `status: saved` is returned only after commit. Stage 1 `checkpoint_save` / `checkpoint-save` remains available as the lower-level compatibility contract and does not assert an active Stage 3 association.
-5. In a fresh session, first associate that session with `session_associate` / `memories session-associate`, then call `task_briefing` / `memories task-briefing` with project ID, task ID, and that session ID. A missing or mismatched association fails visibly. The packet includes task and session identity, attributed checkpoints and source statuses. Selection is stable and newest-first, up to 20 rows and at most 32,000 checkpoint JSON bytes. The newest checkpoint is retained through a deterministic projection when needed; `detailsTruncated`, `sourcesOmitted`, and `omittedSourceCount` disclose omissions without cutting source references. `omittedCheckpointCount` and `truncated` report omitted history or checkpoint content. Project knowledge is called out as unavailable unless explicitly stored. Source references remain `unverified`; they are not proof. The original `task_load` remains available with its Stage 2 response contract.
+4. Save a Stage 3 checkpoint with `checkpoint_update` / `checkpoint-update`. It requires the associated `sessionId` and verifies the current project, task, harness, and workspace in the same immediate SQLite transaction as the write. New writes to an inactive or mismatched association fail. A retry for an already saved `(project, task, dedupeKey)` returns the original record if the session ID, harness, and workspace match its historical attribution, even after that session switches tasks. `status: saved` is returned only after commit. Stage 1 `checkpoint_save` / `checkpoint-save` remains available as the lower-level compatibility contract and does not assert an active Stage 3 association.
+5. In a fresh session, first associate that session with `session_associate` / `memories session-associate`, then call `task_briefing` / `memories task-briefing` with project ID, task ID, and that session ID. A missing or mismatched association fails visibly. The packet includes task and session identity, attributed checkpoints and source statuses. Selection is stable and newest-first, up to 20 rows and at most 32,000 UTF-8 bytes for the serialized checkpoint array, including brackets and separators. The newest checkpoint is retained through a deterministic projection when needed; `metadataTruncated`, `detailsTruncated`, `sourcesOmitted`, and `omittedSourceCount` disclose omissions without cutting source references. `omittedCheckpointCount` and `truncated` report omitted history or checkpoint content. Project knowledge is called out as unavailable unless explicitly stored. Source references remain `unverified`; they are not proof. The original `task_load` remains available with its Stage 2 response contract.
 
 Association is a current pointer. A session ID cannot be reassigned to a different harness identity; the same harness can explicitly switch project/task/workspace. Association changes do not rewrite checkpoint history. There is no automatic capture, task inference, extraction, source verification, or project refresh.
 
@@ -36,7 +36,7 @@ This procedure uses a throwaway fixture repository and a fresh data root. Use sy
 2. Start a real Codex `exec --ephemeral --json` session in the fixture. Provide only the task objective and work request. Its session must call `session_associate`, implement a partial feature, run the tests it claims, then call `checkpoint_update` with that same session ID or a clearly marked alias and matching harness/workspace. The checkpoint should contain the observed progress, a decision, the remaining next step, partial coverage, and file/commit references. Wait for the tool result with `status: saved` before that session exits. Do not submit a prepared checkpoint fixture.
 3. Inspect the MCP call result and save receipt ID. Exit Codex completely. Wait for the 1-second idle grace, confirm the reported core PID has exited, then start a fresh CLI `task-briefing` request with the same explicit session association and record the new core identity and checkpoint ID. Confirm the loaded checkpoint is from the same project/task and all references are `unverified`.
 4. Independently check each cited path/commit against the fixture and note whether it supports the particular claim. This does not promote the stored checkpoint.
-5. In the disposable fixture, run `opencode mcp add memories -- node --experimental-strip-types "$MEMORIES_REPO/src/mcp.ts" --data-dir "$MEMORIES_DATA_DIR"`. This writes only the fixture project config. Check `opencode debug config --standalone` and `opencode mcp list --standalone` separately; config visibility does not prove tool discovery. Start a fresh `opencode run --standalone --auto --format json` process with a neutral instruction: continue the named Memories task, associate the supplied local session alias, call `task_briefing` with that alias, use the returned packet, implement the next step, and run the tests. Do not include checkpoint text or the distinguishing decision in the prompt. Capture tool calls and the resulting diff locally.
+5. Configure the fixture-local MCP server and warm the dedicated OpenCode loopback server using the commands below. Once the intended provider is available, start a fresh session on that server with only the task identity and neutral continuation prompt. Capture tool calls and the resulting diff locally.
 6. Confirm OpenCode loaded through `task_briefing` over MCP, attributed its chosen next step to the loaded checkpoint, completed the predetermined step, and passed the fixture tests. Record source checks and diff. Remove temporary harness config, raw logs, and the temporary fixture/data directories after preserving sanitized evidence.
 
 ### Runnable synthetic fixture setup
@@ -106,16 +106,33 @@ codex exec --ignore-user-config --ephemeral --approve-for-me --json -C "$FIXTURE
 
 Codex's outer JSON event stream records the actual MCP call arguments and receipt. Keep that raw stream in `$FIXTURE_ROOT/evidence`, outside Git, then write only the sanitized evidence to the PR.
 
-The matching OpenCode setup and neutral continuation invocation are:
+Configure the fixture and start a dedicated loopback server from the same shell. Keep the generated server password local to that shell. It protects the temporary OpenCode server and is separate from provider authentication.
 
 ```sh
 cd "$FIXTURE"
 opencode mcp add memories -- node --experimental-strip-types "$MEMORIES_REPO/src/mcp.ts" --data-dir "$MEMORIES_DATA_DIR"
-opencode debug config --standalone
-opencode mcp list --standalone
-opencode run --standalone --auto --format json \
+export OPENCODE_SERVER_PASSWORD="$(node -p "require('node:crypto').randomBytes(24).toString('hex')")"
+OC_URL=http://127.0.0.1:47620
+opencode serve --hostname 127.0.0.1 --port 47620 > "$FIXTURE_ROOT/evidence/opencode-server.log" 2>&1 &
+OC_PID=$!
+for attempt in $(seq 1 30); do
+  if opencode api --server "$OC_URL" GET /api/plugin --param "directory=$FIXTURE" \
+    | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{try{process.exitCode=JSON.parse(s).data.some(p=>p.id==="opencode.config.mcp"&&p.state.status==="active")?0:1}catch{process.exitCode=1}})'; then
+    break
+  fi
+  sleep 1
+done
+opencode mcp list --server "$OC_URL"
+```
+
+Proceed once the list shows `memories connected`. Use a fresh session on that same server after the intended provider is available.
+
+```sh
+opencode run --server "$OC_URL" --auto --format json \
   "Continue project $PROJECT_ID, task $TASK_ID. Explicitly call session_associate with a fresh sessionId opencode-stage3-fixture, sessionAgent opencode, and workspace $FIXTURE. Then call task_briefing over Memories MCP using that identity, follow the returned next step, implement it, and run the fixture tests. Do not use information from the earlier agent prompt." \
   > "$FIXTURE_ROOT/evidence/opencode-events.jsonl"
+kill "$OC_PID"
+unset OPENCODE_SERVER_PASSWORD
 ```
 
 Do not export, inspect, or copy provider credentials as part of this experiment. If OpenCode reports expired provider authentication, the owner must renew the key in OpenCode Console and replace it in the OpenCode client or secret store; signing in again does not renew that key.
@@ -123,6 +140,10 @@ Do not export, inspect, or copy provider credentials as part of this experiment.
 The OpenCode project config is temporary and must be removed before final fixture diff review. Exact CLI flags vary by installed release; record `codex --version` and `opencode --version`. Both harnesses start the production stdio adapter and share the same data root. A direct CLI briefing used to inspect durability must not be presented as the continuation agent's retrieval call.
 
 ## Recorded Issue #19 experiment
+
+### Second review discovery probe
+
+With OpenCode v2.3.0, a fixture-local config and isolated XDG directories, standalone listing and the cold loopback server both initially listed zero MCP servers. Calling `GET /api/plugin` for the fixture directory on that loopback server showed `opencode.config.mcp` active. Listing MCP servers on the same server then returned `✓ memories connected`. This probe used the production Memories stdio adapter and made no provider request. The [upstream CLI readiness fix](https://github.com/anomalyco/opencode/pull/65233) describes the same plugin startup behavior. Real coding-agent continuation remains pending owner restoration of provider authentication.
 
 ### Review regression run (2026-12-02)
 

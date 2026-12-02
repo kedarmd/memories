@@ -192,6 +192,13 @@ test('association-aware checkpoint updates enforce active scope and attribution 
     assert.throws(() => store.updateCheckpoint(update('update-task-one', 'wrong-workspace', { workspace: '/other-worktree' })), /not actively associated/);
 
     store.associateSession({ projectId: 'update-project', taskId: 'update-task-two', sessionId: 'codex-session', sessionAgent: 'codex', workspace: '/worktree' });
+    store.associateSession({ projectId: 'update-project', taskId: 'update-task-one', sessionId: 'other-session', sessionAgent: 'codex', workspace: '/worktree' });
+    for (const attribution of [
+      { sessionId: 'unknown-session' }, { sessionId: 'other-session' },
+      { sessionAgent: 'opencode' }, { workspace: '/other-worktree' },
+    ]) {
+      assert.throws(() => store.updateCheckpoint(update('update-task-one', 'update-key', attribution)), /different session attribution/);
+    }
     const retry = store.updateCheckpoint(update('update-task-one', 'update-key', { summary: 'retry after switch' }));
     assert.equal(retry.id, first.id);
     assert.equal(retry.summary, 'first committed');
@@ -202,8 +209,55 @@ test('association-aware checkpoint updates enforce active scope and attribution 
     const { sessionId: _legacySessionId, ...legacyInput } = checkpoint('update-project', 'update-task-two', 'legacy-stage1-key');
     const legacy = store.saveCheckpoint({ ...legacyInput, sessionAgent: 'legacy-client' });
     assert.equal(legacy.status, 'saved');
+    assert.throws(() => store.updateCheckpoint(update('update-task-two', 'legacy-stage1-key')), /different session attribution/);
     store.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('briefing checkpoint array fits the exact serialized byte budget with escaped and Unicode text', async () => {
+  const root = fixture();
+  const store = new MemoriesStore(root);
+  try {
+    store.registerProject(project('byte-project'));
+    store.createTask(task('byte-project', 'byte-task'));
+    const scope = { projectId: 'byte-project', taskId: 'byte-task', sessionId: 'byte-session' };
+    store.associateSession({ ...scope, sessionAgent: 'codex', workspace: '/fixture' });
+    const escaped = '\u0001'.repeat(1999);
+    const saved = store.saveCheckpoint({
+      ...checkpoint(scope.projectId, scope.taskId),
+      summary: 'S' + escaped, workspace: 'W' + escaped,
+      coverage: { status: 'partial', notes: 'N' + escaped },
+      details: 'Progress. ' + '😀\u0001'.repeat(6000) + ' NEXT: Finish.',
+    });
+    const packet = store.loadTaskBriefing(scope)!;
+    const latest = packet.checkpoints[0]!;
+    assert.equal(latest.id, saved.id);
+    assert.equal(latest.metadataTruncated, true);
+    assert.equal(latest.detailsTruncated, true);
+    assert.match(latest.details, /^Progress.*NEXT: Finish\.$/s);
+    assert.doesNotMatch(latest.details, /[\uD800-\uDFFF]/u);
+    assert.ok(Buffer.byteLength(JSON.stringify(packet.checkpoints)) <= 32_000);
+    assert.deepEqual(store.loadTaskBriefing(scope), packet);
+    const exactScope = { ...scope, taskId: 'exact-task' };
+    store.createTask(task(scope.projectId, exactScope.taskId, 'Exact byte budget'));
+    store.associateSession({ ...exactScope, sessionAgent: 'codex', workspace: '/fixture' });
+    const exactInput = { ...checkpoint(scope.projectId, exactScope.taskId), details: 'x' };
+    const baseline = store.saveCheckpoint(exactInput);
+    const baselineBytes = Buffer.byteLength(JSON.stringify([{
+      ...baseline, detailsTruncated: false, sourcesOmitted: false, omittedSourceCount: 0,
+    }]));
+    // Use a fresh key of equal length so the serialized overhead stays constant.
+    const remaining = 32_000 - baselineBytes;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const exact = store.saveCheckpoint({
+      ...exactInput, dedupeKey: 'y'.repeat(exactInput.dedupeKey.length),
+      details: 'x' + '\u0001'.repeat(Math.floor(remaining / 6)) + 'y'.repeat(remaining % 6),
+    });
+    const exactPacket = store.loadTaskBriefing(exactScope)!;
+    assert.equal(exactPacket.checkpoints[0]?.id, exact.id);
+    assert.equal(Buffer.byteLength(JSON.stringify(exactPacket.checkpoints)), 32_000);
+
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test('task briefing retains latest context and explicitly omits oversized sources and older history', async () => {

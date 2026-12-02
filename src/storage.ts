@@ -85,6 +85,7 @@ export type TaskBriefing = TaskPacket & {
 };
 export type BriefingCheckpoint = Omit<CheckpointRecord, 'sources'> & {
   sources: CheckpointRecord['sources'];
+  metadataTruncated?: true;
   detailsTruncated: boolean;
   sourcesOmitted: boolean;
   omittedSourceCount: number;
@@ -207,7 +208,12 @@ export class MemoriesStore {
       const prior = this.#db.prepare('SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? AND dedupe_key = ?')
         .get(input.projectId, input.taskId, input.dedupeKey) as SqlRow | undefined;
       // Idempotent retry returns the original record, even if the session has since switched tasks.
-      if (prior) return this.#checkpointFromRow(prior);
+      if (prior) {
+        if (prior.session_id !== input.sessionId || prior.session_agent !== input.sessionAgent || prior.workspace !== input.workspace) {
+          throw new Error('Checkpoint dedupe key is already in use with different session attribution');
+        }
+        return this.#checkpointFromRow(prior);
+      }
       const active = this.#db.prepare(`SELECT project_id, task_id, session_agent, workspace FROM session_associations
         WHERE session_id = ?`).get(input.sessionId) as SqlRow | undefined;
       if (!active || active.project_id !== input.projectId || active.task_id !== input.taskId ||
@@ -292,19 +298,19 @@ export class MemoriesStore {
     const total = Number((this.#db.prepare('SELECT count(*) AS count FROM checkpoints WHERE project_id = ? AND task_id = ?')
       .get(input.projectId, input.taskId) as SqlRow).count);
     const checkpoints: BriefingCheckpoint[] = [];
-    let used = 0;
+    let used = 2; // JSON array brackets
     let truncated = false;
     for (let index = 0; index < rows.length; index += 1) {
       const record = this.#checkpointFromRow(rows[index]!);
-      const remaining = MAX_BRIEFING_CHECKPOINT_BYTES - used;
+      const remaining = MAX_BRIEFING_CHECKPOINT_BYTES - used - (index === 0 ? 0 : 1);
       const briefingRecord = index === 0
         ? this.#projectLatestCheckpoint(record, remaining)
         : this.#fullBriefingCheckpoint(record, remaining);
       if (!briefingRecord) { truncated = true; break; }
       checkpoints.push(briefingRecord);
-      if (briefingRecord.detailsTruncated || briefingRecord.sourcesOmitted) truncated = true;
+      if (briefingRecord.metadataTruncated || briefingRecord.detailsTruncated || briefingRecord.sourcesOmitted) truncated = true;
       const size = Buffer.byteLength(JSON.stringify(briefingRecord));
-      used += size;
+      used += size + (index === 0 ? 0 : 1);
     }
     return {
       projectId: input.projectId,
@@ -331,7 +337,7 @@ export class MemoriesStore {
     const complete = this.#fullBriefingCheckpoint(record, budget);
     if (complete) return complete;
 
-    const withoutSources: BriefingCheckpoint = {
+    let withoutSources: BriefingCheckpoint = {
       ...record,
       sources: [],
       detailsTruncated: false,
@@ -351,6 +357,17 @@ export class MemoriesStore {
         : `${codepoints.slice(0, prefix).join('')}${marker(omitted)}${suffix ? codepoints.slice(-suffix).join('') : ''}`;
       return { ...withoutSources, details, detailsTruncated: omitted > 0 };
     };
+    if (Buffer.byteLength(JSON.stringify(projectDetails(0))) > budget) {
+      // Bound variable metadata while keeping IDs, coverage status, and harness intact.
+      const excerpt = (value: string) => Array.from(value).slice(0, 512).join('');
+      withoutSources = {
+        ...withoutSources,
+        summary: excerpt(record.summary),
+        workspace: excerpt(record.workspace),
+        coverage: { ...record.coverage, notes: excerpt(record.coverage.notes) },
+        metadataTruncated: true,
+      };
+    }
     let low = 0;
     let high = codepoints.length;
     let best = projectDetails(0);
@@ -361,6 +378,9 @@ export class MemoriesStore {
         best = candidate;
         low = middle + 1;
       } else high = middle - 1;
+    }
+    if (Buffer.byteLength(JSON.stringify(best)) > budget) {
+      throw new Error('Latest checkpoint projection exceeds the briefing byte budget');
     }
     return best;
   }
