@@ -71,6 +71,41 @@
       "when": 1796211990314,
       "tag": "0009_lumpy_chat",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796237430146,
+      "tag": "0010_omniscient_captain_cross",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796237691886,
+      "tag": "0011_certain_shinko_yamashiro",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796239853994,
+      "tag": "0012_amazing_spencer_smythe",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796418593342,
+      "tag": "0013_equal_power_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796420055431,
+      "tag": "0014_same_toxin",
+      "breakpoints": true
     }
   ]
 }

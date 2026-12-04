@@ -106,6 +106,7 @@ export const extractionProposals = sqliteTable('extraction_proposals', {
   createdAt: text('created_at').notNull(),
 }, (table) => [
   uniqueIndex('extraction_proposals_job_unique').on(table.jobId),
+  index('extraction_proposals_project_recent').on(table.projectId, sql`${table.createdAt} DESC`, table.id),
   foreignKey({ columns: [table.projectId, table.taskId], foreignColumns: [tasks.projectId, tasks.id], name: 'extraction_proposals_task_project_fk' }).onDelete('cascade'),
   foreignKey({ columns: [table.projectId, table.taskId, table.checkpointId], foreignColumns: [checkpoints.projectId, checkpoints.taskId, checkpoints.id], name: 'extraction_proposals_checkpoint_scope_fk' }).onDelete('cascade'),
   check('extraction_proposals_status_check', sql`${table.status} = 'proposed-unverified'`),
@@ -118,4 +119,85 @@ export const executorSettings = sqliteTable('executor_settings', {
   consentCategories: text('consent_categories').notNull(),
   enabled: integer('enabled', { mode: 'boolean' }).notNull(),
   updatedAt: text('updated_at').notNull(),
+});
+
+export const knowledgeProjects = sqliteTable('knowledge_projects', {
+  projectId: text('project_id').primaryKey().notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  branch: text('branch').notNull(),
+  revision: integer('revision').notNull().default(1),
+  verifiedBranch: text('verified_branch'),
+  verifiedCommit: text('verified_commit'),
+  verifiedJob: text('verified_job'),
+});
+
+export const knowledgeSections = sqliteTable('knowledge_sections', {
+  projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  category: text('category').notNull(),
+  markdown: text('markdown').notNull(),
+  citation: text('citation').notNull(),
+  reviewEvidence: text('review_evidence'),
+}, (table) => [uniqueIndex('knowledge_section_scope').on(table.projectId, table.id)]);
+
+export const refreshJobs = sqliteTable('refresh_jobs', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  branch: text('branch').notNull(),
+  revision: integer('revision').notNull(),
+  commit: text('commit_id'),
+  baseJob: text('base_job'),
+  providerConsent: text('provider_consent'),
+  providerProposal: text('provider_proposal'),
+  sourceScope: text('source_scope'),
+  status: text('status').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  snapshot: text('snapshot'),
+  error: text('error'),
+  createdAt: text('created_at').notNull(),
+}, (table) => [index('refresh_jobs_queue').on(table.status, table.createdAt)]);
+
+export const knowledgeReviews = sqliteTable('knowledge_reviews', {
+  id: text('id').primaryKey().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  reason: text('reason').notNull(),
+  resolution: text('resolution'),
+  rationale: text('rationale'),
+  resolvedAt: text('resolved_at'),
+});
+
+export const knowledgeChanges = sqliteTable('knowledge_changes', {
+  jobId: text('job_id').notNull().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  sectionId: text('section_id').notNull(),
+  previousCitation: text('previous_citation').notNull(),
+  nextCitation: text('next_citation'),
+  rationale: text('rationale').notNull(),
+}, (table) => [uniqueIndex('knowledge_change_scope').on(table.jobId, table.sectionId)]);
+
+export const refreshAttempts = sqliteTable('refresh_attempts', {
+  jobId: text('job_id').notNull().references(() => refreshJobs.id, { onDelete: 'cascade' }),
+  ordinal: integer('ordinal').notNull(),
+  status: text('status').notNull(),
+  startedAt: text('started_at').notNull(),
+  finishedAt: text('finished_at'),
+  error: text('error'),
+  runnerId: text('runner_id'),
+  runnerPid: integer('runner_pid'),
+  runnerStartTime: text('runner_start_time'),
+  runnerActive: integer('runner_active').notNull().default(0),
+  manifest: text('manifest'),
+  providerStartedAt: text('provider_started_at'),
+  inputBytes: integer('input_bytes'),
+  outputBytes: integer('output_bytes'),
+}, (table) => [
+  uniqueIndex('refresh_runner_id').on(table.runnerId),
+  uniqueIndex('refresh_attempt_scope').on(table.jobId, table.ordinal),
+  check('refresh_attempt_ordinal_check', sql`${table.ordinal} BETWEEN 1 AND 3`),
+  check('refresh_attempt_status_check', sql`${table.status} IN ('running','completed','failed','review-required')`),
+]);
+
+export const refreshProviderSettings = sqliteTable('refresh_provider_settings', {
+  projectId: text('project_id').primaryKey().notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  model: text('model').notNull(),
+  categories: text('categories').notNull(),
+  version: text('version').notNull(),
+  selectionVersion: text('selection_version'),
 });

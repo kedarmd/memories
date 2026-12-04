@@ -30,6 +30,16 @@ Commands:
   extraction-retry   Explicitly retry one failed/review-required extraction job
   extraction-delete Delete the proposal artifact while preserving its checkpoint
 
+  refresh-configure  Explicitly select a registered project's local primary branch
+  refresh-provider-configure Grant project-source consent for the global Codex model
+  refresh-provider-disable Revoke scoped provider refresh consent
+  refresh-enqueue    Pin a read-only Git refresh; provider mode accepts explicit bounded paths
+  refresh-inspect    Read scoped status, evidence and review
+  refresh-retry      Explicitly retry a failed refresh
+  knowledge-inspect  List current sections, recent jobs and review items
+  knowledge-search   Search current sections and optional task history
+  knowledge-review   Resolve a scoped review item with a rationale
+
 Structured JSON is read from --input FILE or stdin and is limited to 128,000 bytes. Each command accepts one JSON object.
 Set MEMORIES_DATA_DIR (or XDG_DATA_HOME) to choose an isolated data root.
 Linux default: ~/.local/share/memories; the data directory is created with mode 0700.
@@ -69,7 +79,7 @@ async function run(): Promise<void> {
       stdout.write(help);
       return;
     }
-    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete'].includes(args.command)) {
+    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     const input = args.command === 'executor-disable' ? {} : await readStructuredInput(args.inputFile, stdin);
@@ -79,7 +89,7 @@ async function run(): Promise<void> {
     const coreIdentity = client.identity;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete', input),
+        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

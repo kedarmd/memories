@@ -1,0 +1,1 @@
+ALTER TABLE `refresh_jobs` ADD `source_scope` text;

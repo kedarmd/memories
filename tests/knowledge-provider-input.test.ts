@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import type { RefreshProviderWork } from '../src/knowledge-contracts.ts';
+import { buildRefreshProviderInput, MAX_REFRESH_INPUT_BYTES, validateRefreshProposal } from '../src/knowledge-provider-input.ts';
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'memories-provider-source-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  writeFileSync(join(root, 'billing.ts'), 'export const billingMode = "invoice";\nconst token = "SYNTHETIC-SECRET";\nconst config = {"token":"QUOTED-ASSIGNMENT-SECRET"};\n');
+  writeFileSync(join(root, 'credentials.ts'), 'const privateData = "OMIT-SENSITIVE-FILE";\n');
+  writeFileSync(join(root, 'second.ts'), 'export const unrelated = true;\n');
+  symlinkSync('billing.ts', join(root, 'shortcut.ts'));
+  git('add', '.');
+  git('commit', '-qm', 'fixture source');
+  const commit = git('rev-parse', 'HEAD');
+  const citation = (path: string) => ({ path, commit, blob: git('rev-parse', `${commit}:${path}`) });
+  const work: RefreshProviderWork = {
+    root, commit, jobId: 'job', attemptId: 'attempt', projectId: 'project',
+    model: 'fixture-only', consentVersion: 'consent', paths: [citation('billing.ts')], decisions: [],
+  };
+  const redact = (text: string) => text.replaceAll('SYNTHETIC-SECRET', '[REDACTED]');
+  return { citation, work, redact };
+}
+
+test('builds only redacted pinned source and matching decision excerpts, and persists hashes without text', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  work.paths.push(citation('credentials.ts'));
+  writeFileSync(join(work.root, 'billing.ts'), 'DIRTY-WORKTREE-TEXT');
+  const decisions = [
+    { proposalId: 'decision-relevant', paths: ['billing.ts', 'credentials.ts'], text: 'Previously used SYNTHETIC-SECRET.' },
+    { proposalId: 'decision-unrelated', paths: ['second.ts'], text: 'UNRELATED-DECISION-TEXT' },
+    { proposalId: 'no-consent-text', paths: ['billing.ts'] },
+  ];
+  const result = await buildRefreshProviderInput({ ...work, decisions }, redact);
+  assert.match(result.prompt, /billingMode/);
+  assert.match(result.prompt, /Previously used \[REDACTED\]/);
+  assert.doesNotMatch(result.prompt, /SYNTHETIC-SECRET|DIRTY-WORKTREE-TEXT|UNRELATED-DECISION-TEXT|OMIT-SENSITIVE-FILE|QUOTED-ASSIGNMENT-SECRET|no-consent-text|credentials\.ts/);
+  assert.equal(result.bytes, Buffer.byteLength(result.prompt));
+  assert.ok(result.bytes <= MAX_REFRESH_INPUT_BYTES);
+  assert.equal(result.manifest.commit, work.commit);
+  assert.equal(result.manifest.sources.length, 1);
+  assert.equal(result.manifest.sources[0]?.endLine, 3);
+  assert.match(result.manifest.sources[0]?.redactedSha256 ?? '', /^[a-f0-9]{64}$/);
+  assert.deepEqual(result.manifest.decisions.map(({ proposalId, paths }) => ({ proposalId, paths })),
+    [{ proposalId: 'decision-relevant', paths: ['billing.ts'] }]);
+  assert.doesNotMatch(JSON.stringify(result.manifest), /billingMode|Previously/);
+  assert.ok(result.manifest.omissions.length > 0);
+});
+
+test('rejects an untracked path, an incorrect blob, and a Git symlink', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  for (const path of [{ ...citation('billing.ts'), path: 'missing.ts' },
+    { ...citation('billing.ts'), blob: citation('second.ts').blob }, citation('shortcut.ts')]) {
+    await assert.rejects(buildRefreshProviderInput({ ...work, paths: [path] }, redact), /matching regular file/);
+  }
+});
+
+test('validates supplied citation ranges and isolates historical observations, while preserving epistemic status', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  work.paths.push(citation('second.ts'));
+  const decisions = [{ proposalId: 'decision-relevant', paths: ['billing.ts'], text: 'Old billing decision.' }];
+  const { manifest } = await buildRefreshProviderInput({ ...work, decisions }, redact);
+  const ref = { path: 'billing.ts', blob: citation('billing.ts').blob, startLine: 1, endLine: 2 };
+  const section = { title: 'Billing', category: 'business', markdown: 'The source selects invoice billing. SYNTHETIC-SECRET', citations: [ref] };
+  const observation = { proposalId: 'decision-relevant', explanation: 'Potentially still applicable.', citations: [ref] };
+  const proposal = { status: 'proposed-unverified', sections: [section], observations: [observation], uncertainties: [] };
+  const accepted = validateRefreshProposal(proposal, manifest, redact);
+  assert.equal(accepted.status, 'proposed-unverified');
+  assert.match(accepted.sections[0]?.markdown ?? '', /\[REDACTED\]/);
+  for (const invalid of [{ ...ref, endLine: 4 }, { ...ref, endLine: 1, startLine: 2 }, { ...ref, blob: citation('second.ts').blob }]) {
+    assert.throws(() => validateRefreshProposal({ ...proposal, sections: [{ ...section, citations: [invalid] }] }, manifest, redact), /outside the supplied/);
+  }
+  assert.throws(() => validateRefreshProposal({ ...proposal, observations: [{ ...observation, proposalId: 'forged' }] }, manifest, redact), /out-of-scope/);
+  const unrelated = { path: 'second.ts', blob: citation('second.ts').blob, startLine: 1, endLine: 1 };
+  assert.throws(() => validateRefreshProposal({ ...proposal, observations: [{ ...observation, citations: [unrelated] }] }, manifest, redact), /out-of-scope/);
+  assert.throws(() => validateRefreshProposal({ ...proposal, status: 'verified' }, manifest, redact));
+});

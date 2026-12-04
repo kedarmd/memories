@@ -1,3 +1,4 @@
+import { KnowledgeStore } from './knowledge-store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { kill } from 'node:process';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -61,7 +62,7 @@ export const associateSessionInput = z.object({
 export const configureExecutorInput = z.object({
   provider: z.literal('codex-cli'),
   model: safeText(120),
-  consentCategories: z.array(z.enum(['checkpoint-text', 'source-reference-metadata', 'repository-source-files'])).min(1).max(3),
+  consentCategories: z.array(z.enum(['checkpoint-text', 'source-reference-metadata', 'repository-source-files'])).max(3),
   enabled: z.literal(true),
 }).strict();
 export const enqueueExtractionInput = z.object({ projectId: idSchema, taskId: idSchema, checkpointId: idSchema, idempotencyKey: idSchema }).strict();
@@ -268,12 +269,14 @@ export function ensurePrivateDataRoot(dataRoot: string): string {
 export class MemoriesStore {
   readonly dataRoot: string;
   readonly databasePath: string;
+  readonly knowledge: KnowledgeStore;
   readonly #db: Database.Database;
 
   constructor(dataRoot = defaultDataRoot()) {
     this.dataRoot = ensurePrivateDataRoot(dataRoot);
     this.databasePath = join(this.dataRoot, 'memories.sqlite');
     this.#db = new Database(this.databasePath);
+    this.knowledge = new KnowledgeStore(this.#db, redactExtractionText);
     try {
       this.#db.pragma('busy_timeout = 10000');
       this.#db.pragma('foreign_keys = ON');
@@ -350,6 +353,13 @@ export class MemoriesStore {
     const categories = JSON.parse(String(row.consent_categories)) as string[];
     const version = createHash('sha256').update(JSON.stringify(['codex-cli', String(row.model), [...categories].sort()])).digest('hex');
     return { provider: 'codex-cli', model: String(row.model), enabled: true, consentCategories: categories, consentVersion: version };
+  }
+
+  executorSelection(): { provider: 'codex-cli'; model: string; selectionVersion: string } | null {
+    const row = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
+    if (!row || row.provider !== 'codex-cli') return null;
+    const model = String(row.model);
+    return { provider: 'codex-cli', model, selectionVersion: createHash('sha256').update(JSON.stringify([row.provider, model])).digest('hex') };
   }
 
   enqueueExtraction(raw: unknown): Record<string, unknown> {

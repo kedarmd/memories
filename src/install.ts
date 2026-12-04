@@ -12,7 +12,7 @@ import { z } from 'zod';
 
 const repo = resolve(import.meta.dirname, '..');
 const launcher = join(repo, 'bin/memories');
-const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume'];
+const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume', 'memories-refresh'];
 const objectSchema = z.record(z.string(), z.unknown());
 const jsonOptions = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
 const usage = 'Usage: memories install|disable [codex|opencode|all] [--capture] [--data-dir DIR] [--apply]\n'

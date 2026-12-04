@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'jsonc-parser';
 
-const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume'];
+const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume', 'memories-refresh'];
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'memories-installer-'));
@@ -36,7 +36,7 @@ function fixture(t: TestContext) {
   }
 
   // Install from a relocatable checkout with paths containing spaces and apostrophes.
-  for (const asset of ['src/install.ts', 'bin/memories', ...['cli.ts', 'mcp.ts', 'shared-core.ts', 'storage.ts', 'schema.ts', 'runtime-limits.ts', 'cli-input.ts', 'capture.ts', 'executor.ts', 'extraction.ts', 'retrieval-f4.ts', 'continuation.ts', 'line-framing.ts'].map(name => 'src/' + name)]) {
+  for (const asset of ['src/install.ts', 'bin/memories', ...['cli.ts', 'mcp.ts', 'shared-core.ts', 'storage.ts', 'schema.ts', 'runtime-limits.ts', 'cli-input.ts', 'capture.ts', 'executor.ts', 'extraction.ts', 'retrieval-f4.ts', 'continuation.ts', 'line-framing.ts', 'knowledge-store.ts', 'knowledge-contracts.ts', 'knowledge-git.ts', 'knowledge-search.ts', 'knowledge-provider-input.ts'].map(name => 'src/' + name)]) {
     const source = resolve(import.meta.dirname, '..', asset);
     const destination = join(installRoot, asset);
     mkdirSync(dirname(destination), { recursive: true });

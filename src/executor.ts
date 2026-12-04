@@ -7,6 +7,8 @@ import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
 import { linuxProcessGroupMembers, MemoriesStore, MAX_EXTRACTION_INPUT_BYTES, MAX_EXTRACTION_OUTPUT_BYTES, extractionProposalSchema, redactExtractionText, type CheckpointRecord } from './storage.ts';
+import { refreshProposal } from './knowledge-contracts.ts';
+import { buildRefreshProviderInput } from './knowledge-provider-input.ts';
 
 const MAX_EXECUTION_MS = 180_000;
 const MAX_STDOUT_BYTES = 64_000;
@@ -225,66 +227,61 @@ async function confirmDescendantsStopped(): Promise<void> {
   if (linuxProcessGroupMembers(process.pid).some((pid) => pid !== process.pid)) throw new Error('Executor descendants remain alive; refusing to release the worker slot');
 }
 
-function zodSchemaJson(): Record<string, unknown> {
-  return z.toJSONSchema(extractionProposalSchema, { target: 'draft-7' }) as Record<string, unknown>;
-}
+type PreparedInvocation = {
+  prompt: string;
+  authorize: () => void;
+  recordSpawn: () => void;
+  recordBytes?: (outputBytes: number) => void;
+  complete: (output: unknown, outputBytes: number) => void | Promise<void>;
+};
 
-async function codexExtract(store: MemoriesStore, jobId: string, attemptId: string, checkpoint: CheckpointRecord): Promise<void> {
-  const configuration = store.executorConfiguration();
-  if (!configuration?.enabled || configuration.provider !== 'codex-cli' || !configuration.consentCategories.includes('checkpoint-text')) throw new Error('Provider/model consent is disabled or does not authorize checkpoint data');
-  const registeredRoot = store.getProjectRoot(checkpoint.projectId);
-  if (!registeredRoot) throw new Error('Extraction requires an explicitly registered local repository root');
-  const project = sourceWorkspace(checkpoint, registeredRoot);
-  const temp = join(store.dataRoot, `.memories-extraction-${attemptId}`);
-  try { mkdirSync(temp, { mode: 0o700 }); } catch (error) { throw new Error(`Cannot create private extraction workspace: ${error instanceof Error ? error.message : 'unknown error'}`); }
+const freezeTree = (dir: string) => {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const childPath = join(dir, entry.name);
+    if (entry.isDirectory()) freezeTree(childPath); else chmodSync(childPath, 0o400);
+  }
+  chmodSync(dir, 0o500);
+};
+
+async function executeCodex(options: {
+  dataRoot: string;
+  attemptId: string;
+  model: string;
+  schema: z.ZodType;
+  prepare: (workspace: string) => PreparedInvocation | Promise<PreparedInvocation>;
+}): Promise<void> {
+  const temp = join(options.dataRoot, `.memories-extraction-${options.attemptId}`);
+  mkdirSync(temp, { mode: 0o700 });
   let providerLaunched = false;
   try {
     const workspace = join(temp, 'workspace');
     mkdirSync(workspace, { mode: 0o700 });
-    const includeFiles = configuration.consentCategories.includes('repository-source-files');
-    const includeMetadata = configuration.consentCategories.includes('source-reference-metadata');
-    const approvedEvidence: Array<{ reference: string; text: string; sha256: string }> = [];
-    for (const source of (includeFiles && includeMetadata ? checkpoint.sources.filter((entry) => entry.kind === 'file').slice(0, MAX_SOURCE_FILES) : [])) {
-      if (!safeFileReference(source.reference)) continue;
-      const evidence = readCurrentSource(project, source.reference);
-      if (!evidence) continue;
-      approvedEvidence.push({ reference: source.reference, ...evidence });
-      const destination = join(workspace, source.reference);
-      mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
-      writeFileSync(destination, evidence.text, { mode: 0o400, flag: 'wx' });
-    }
-    const freezeTree = (dir: string) => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const childPath = join(dir, entry.name);
-        if (entry.isDirectory()) freezeTree(childPath); else chmodSync(childPath, 0o400);
-      }
-      chmodSync(dir, 0o500);
-    };
+    const input = await options.prepare(workspace);
     freezeTree(workspace);
-    const input = buildExtractionInput(checkpoint, includeMetadata, approvedEvidence);
-    const prompt = promptFor(input.json);
-    if (Buffer.byteLength(prompt) > MAX_EXTRACTION_INPUT_BYTES + 4_000) throw new Error('Extraction prompt exceeds input byte bound');
+    if (Buffer.byteLength(input.prompt) > MAX_EXTRACTION_INPUT_BYTES + 4_000) throw new Error('Executor prompt exceeds input byte bound');
     const outputPath = join(temp, 'last-message.json');
     const schemaPath = join(temp, 'proposal-schema.json');
-    writeFileSync(schemaPath, JSON.stringify(zodSchemaJson()), { mode: 0o600 });
+    writeFileSync(schemaPath, JSON.stringify(z.toJSONSchema(options.schema, { target: 'draft-7' })), { mode: 0o600 });
     runSandboxPreflight(workspace);
     if (interrupted) throw new Error('Executor runner was interrupted before provider invocation');
-    const launchGate = new Database(join(store.dataRoot, '.memories-invocation-gate.sqlite'));
+    const launchGate = new Database(join(options.dataRoot, '.memories-invocation-gate.sqlite'));
     launchGate.pragma('busy_timeout = 5000');
     try {
       launchGate.exec('BEGIN IMMEDIATE');
-      store.authorizeAttemptInvocation(jobId, attemptId, configuration.consentVersion, input.manifest);
+      input.authorize();
       if (interrupted) throw new Error('Executor runner was interrupted before provider invocation');
-      const args = ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--strict-config', '--skip-git-repo-check', '--json', '--model', configuration.model,
+      const args = ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--strict-config', '--skip-git-repo-check', '--json', '--model', options.model,
         ...codexPermissionOverrides(workspace), '--cd', workspace, '--output-schema', schemaPath, '--output-last-message', outputPath, '-'];
       await new Promise<void>((resolvePromise, reject) => {
         const child = spawn(codexExecutable(), args, { cwd: workspace, env: codexEnvironment(), detached: false, stdio: ['pipe', 'pipe', 'pipe'] });
         let stdoutBytes = 0;
         let stderrBytes = 0;
         let timedOut = false;
+        let spawnAuditFailed = false;
         let outputExceeded = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const outputWatch = setInterval(() => {
+          if (outputExceeded) return;
           try {
             const info = lstatSync(outputPath);
             if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_EXTRACTION_OUTPUT_BYTES) throw new Error('bounded output exceeded');
@@ -305,10 +302,15 @@ async function codexExtract(store: MemoriesStore, jobId: string, attemptId: stri
         child.stderr.on('data', (chunk: Buffer) => { stderrBytes = Math.min(MAX_STDERR_BYTES, stderrBytes + chunk.length); });
         child.once('spawn', () => {
           providerLaunched = true;
-          store.recordProviderSpawn(jobId, attemptId);
-          releaseGate();
-          timer = setTimeout(() => { timedOut = true; signalDescendants('SIGTERM'); setTimeout(() => signalDescendants('SIGKILL'), 1_000).unref(); }, executionTimeoutMs());
-          child.stdin.end(prompt);
+          try {
+            input.recordSpawn();
+            timer = setTimeout(() => { timedOut = true; signalDescendants('SIGTERM'); setTimeout(() => signalDescendants('SIGKILL'), 1_000).unref(); }, executionTimeoutMs());
+            child.stdin.end(input.prompt);
+          } catch {
+            spawnAuditFailed = true;
+            signalDescendants('SIGTERM');
+            setTimeout(() => signalDescendants('SIGKILL'), 1_000).unref();
+          } finally { releaseGate(); }
         });
         child.once('error', () => {
           if (launchGate.inTransaction) { try { launchGate.exec('ROLLBACK'); } catch { /* Already released. */ } }
@@ -319,6 +321,7 @@ async function codexExtract(store: MemoriesStore, jobId: string, attemptId: stri
           if (timer) clearTimeout(timer);
           if (launchGate.inTransaction) { try { launchGate.exec('ROLLBACK'); } catch { /* Already released. */ } }
           try { await confirmDescendantsStopped(); } catch (error) { reject(new ExecutorFailure(error instanceof Error ? error.message : 'Executor cleanup failed', providerLaunched)); return; }
+          if (spawnAuditFailed) { reject(new ExecutorFailure('Could not persist provider spawn before sending input', providerLaunched)); return; }
           if (interrupted) { reject(new ExecutorFailure('Executor runner was interrupted', providerLaunched)); return; }
           if (timedOut) { reject(new ExecutorFailure('Codex executor timed out', providerLaunched)); return; }
           if (outputExceeded || stdoutBytes > MAX_STDOUT_BYTES) { reject(new ExecutorFailure('Codex executor event stream exceeded its byte limit', providerLaunched)); return; }
@@ -329,15 +332,63 @@ async function codexExtract(store: MemoriesStore, jobId: string, attemptId: stri
       });
     } finally { launchGate.close(); }
     const boundedOutput = readBoundedOutput(outputPath);
-    store.recordAttemptBytes(attemptId, input.bytes, boundedOutput.bytes);
+    input.recordBytes?.(boundedOutput.bytes);
     let parsed: unknown;
     try { parsed = JSON.parse(boundedOutput.text) as unknown; } catch { throw new Error('Codex returned malformed structured output'); }
-    const proposal = extractionProposalSchema.parse(parsed);
-    store.completeExtraction(jobId, attemptId, sanitizeProposal(proposal));
+    await input.complete(parsed, boundedOutput.bytes);
   } catch (error) {
     if (error instanceof ExecutorFailure) throw error;
     throw new ExecutorFailure(error instanceof Error ? error.message : 'Codex extraction failed', providerLaunched);
   } finally { removePrivateTree(temp); }
+}
+
+async function codexExtract(store: MemoriesStore, jobId: string, attemptId: string, checkpoint: CheckpointRecord): Promise<void> {
+  const configuration = store.executorConfiguration();
+  if (!configuration?.enabled || configuration.provider !== 'codex-cli' || !configuration.consentCategories.includes('checkpoint-text')) throw new Error('Provider/model consent is disabled or does not authorize checkpoint data');
+  const registeredRoot = store.getProjectRoot(checkpoint.projectId);
+  if (!registeredRoot) throw new Error('Extraction requires an explicitly registered local repository root');
+  const project = sourceWorkspace(checkpoint, registeredRoot);
+  await executeCodex({
+    dataRoot: store.dataRoot, attemptId, model: configuration.model, schema: extractionProposalSchema,
+    prepare: (workspace) => {
+      const includeFiles = configuration.consentCategories.includes('repository-source-files');
+      const includeMetadata = configuration.consentCategories.includes('source-reference-metadata');
+      const approvedEvidence: Array<{ reference: string; text: string; sha256: string }> = [];
+      for (const source of (includeFiles && includeMetadata ? checkpoint.sources.filter((entry) => entry.kind === 'file').slice(0, MAX_SOURCE_FILES) : [])) {
+        if (!safeFileReference(source.reference)) continue;
+        const evidence = readCurrentSource(project, source.reference);
+        if (!evidence) continue;
+        approvedEvidence.push({ reference: source.reference, ...evidence });
+        const destination = join(workspace, source.reference);
+        mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+        writeFileSync(destination, evidence.text, { mode: 0o400, flag: 'wx' });
+      }
+      const input = buildExtractionInput(checkpoint, includeMetadata, approvedEvidence);
+      return {
+        prompt: promptFor(input.json),
+        authorize: () => store.authorizeAttemptInvocation(jobId, attemptId, configuration.consentVersion, input.manifest),
+        recordSpawn: () => store.recordProviderSpawn(jobId, attemptId),
+        recordBytes: (outputBytes) => store.recordAttemptBytes(attemptId, input.bytes, outputBytes),
+        complete: (raw) => store.completeExtraction(jobId, attemptId, sanitizeProposal(extractionProposalSchema.parse(raw))),
+      };
+    },
+  });
+}
+
+async function codexRefresh(store: MemoriesStore, jobId: string, attemptId: string, projectId: string): Promise<void> {
+  const work = store.knowledge.providerWork(projectId, jobId, attemptId);
+  await executeCodex({
+    dataRoot: store.dataRoot, attemptId, model: work.model, schema: refreshProposal,
+    prepare: async () => {
+      const input = await buildRefreshProviderInput(work, redactExtractionText);
+      return {
+        prompt: input.prompt,
+        authorize: () => store.knowledge.authorizeProvider(work, input.manifest),
+        recordSpawn: () => store.knowledge.recordProviderSpawn(work),
+        complete: (raw, outputBytes) => store.knowledge.completeProvider(work, raw, input.manifest.inputBytes, outputBytes),
+      };
+    },
+  });
 }
 
 function sanitizeProposal(proposal: z.infer<typeof extractionProposalSchema>): z.infer<typeof extractionProposalSchema> {
@@ -349,7 +400,11 @@ function sanitizeProposal(proposal: z.infer<typeof extractionProposalSchema>): z
   };
 }
 
-async function runAttempt(dataRoot: string, jobId: string, attemptId: string, checkpoint: CheckpointRecord): Promise<void> {
+type RunnerScope =
+  | { kind: 'checkpoint'; projectId: string; taskId: string; checkpointId: string }
+  | { kind: 'refresh'; projectId: string };
+
+async function runAttempt(dataRoot: string, jobId: string, attemptId: string, scope: RunnerScope): Promise<void> {
   const lock = new Database(join(resolve(dataRoot), '.memories-executor-lock.sqlite'));
   lock.pragma('busy_timeout = 1');
   let externalEffectsPossible = false;
@@ -357,12 +412,14 @@ async function runAttempt(dataRoot: string, jobId: string, attemptId: string, ch
     lock.exec('BEGIN IMMEDIATE');
     const store = new MemoriesStore(dataRoot);
     try {
-      await Effect.runPromise(Effect.tryPromise({ try: () => codexExtract(store, jobId, attemptId, checkpoint), catch: (error) => {
+      await Effect.runPromise(Effect.tryPromise({ try: () => scope.kind === 'refresh'
+        ? codexRefresh(store, jobId, attemptId, scope.projectId)
+        : codexExtract(store, jobId, attemptId, store.getExtractionCheckpoint(scope.projectId, scope.taskId, scope.checkpointId)), catch: (error) => {
         if (error instanceof ExecutorFailure) externalEffectsPossible = error.externalEffectsPossible;
         return error instanceof Error ? error : new Error(String(error));
       } }));
     } catch (error) {
-      store.failExtraction(jobId, attemptId, error instanceof Error ? error.message : 'Executor failure', interrupted || externalEffectsPossible);
+      failAttempt(store, jobId, attemptId, scope, error, interrupted || externalEffectsPossible);
     } finally { store.close(); }
   } finally {
     try { lock.exec('ROLLBACK'); } catch { /* The transaction is released on process exit. */ }
@@ -370,10 +427,24 @@ async function runAttempt(dataRoot: string, jobId: string, attemptId: string, ch
   }
 }
 
+function failAttempt(store: MemoriesStore, jobId: string, attemptId: string, scope: RunnerScope, error: unknown, uncertain: boolean): void {
+  if (scope.kind === 'refresh') {
+    // Provider errors can include output or evidence. Preserve only a stable diagnostic.
+    const message = uncertain
+      ? 'Provider refresh stopped without a valid proposal. Inspect the attempt before retry.'
+      : 'Provider refresh could not prepare or authorize its bounded evidence.';
+    store.knowledge.failProvider(jobId, attemptId, message, uncertain);
+  } else {
+    store.failExtraction(jobId, attemptId, error instanceof Error ? error.message : 'Executor failure', uncertain);
+  }
+}
+
 export async function runExecutorRunner(args: string[]): Promise<boolean> {
   if (args[0] !== 'executor-runner') return false;
   const [dataRoot, jobId, attemptId, projectId, taskId, checkpointId] = args.slice(1);
   if (!dataRoot || !jobId || !attemptId || !projectId || !taskId || !checkpointId) throw new Error('Executor runner requires scoped job, attempt, and checkpoint identity');
+  const scope: RunnerScope = taskId === 'refresh' && checkpointId === 'refresh' && jobId.startsWith('refresh_')
+    ? { kind: 'refresh', projectId } : { kind: 'checkpoint', projectId, taskId, checkpointId };
   process.once('SIGTERM', () => {
     interrupted = true;
     signalDescendants('SIGTERM');
@@ -382,19 +453,21 @@ export async function runExecutorRunner(args: string[]): Promise<boolean> {
   });
   const bootstrapStore = new MemoriesStore(dataRoot);
   try {
-    await waitForRunnerPersistence(bootstrapStore, attemptId);
-    const checkpoint = bootstrapStore.getExtractionCheckpoint(projectId, taskId, checkpointId);
-    await runAttempt(dataRoot, jobId, attemptId, checkpoint);
+    const runnerMatches = () => scope.kind === 'refresh'
+      ? bootstrapStore.knowledge.runnerMatches(attemptId, process.pid)
+      : bootstrapStore.runnerIdentityMatches(attemptId, process.pid);
+    await waitForRunnerPersistence(runnerMatches);
+    await runAttempt(dataRoot, jobId, attemptId, scope);
   } catch (error) {
-    try { bootstrapStore.failExtraction(jobId, attemptId, error instanceof Error ? error.message : 'Executor runner failed before invocation', true); } catch { /* A live lock owner or storage failure fails closed on restart. */ }
+    try { failAttempt(bootstrapStore, jobId, attemptId, scope, error, true); } catch { /* A live lock owner or storage failure fails closed on restart. */ }
   } finally { bootstrapStore.close(); }
   return true;
 }
 
-async function waitForRunnerPersistence(store: MemoriesStore, attemptId: string): Promise<void> {
+async function waitForRunnerPersistence(runnerMatches: () => boolean): Promise<void> {
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
-    if (store.runnerIdentityMatches(attemptId, process.pid)) return;
+    if (runnerMatches()) return;
     if (interrupted) throw new Error('Executor runner interrupted before its identity was persisted');
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
   }
