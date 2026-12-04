@@ -44,7 +44,7 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     const request = { projectId: 'mine', taskId: 'payments', query: 'Where does refunding happen?' };
     const fresh = searchKnowledge(db, request, 'pinned');
     assert.equal(fresh.freshness, 'at-observed-primary');
-    assert.deepEqual(fresh.matches.map((match) => match.id).sort(), ['duplicate', 'latest', 'stale']);
+    assert.deepEqual(fresh.matches.map((match) => match.id).sort(), ['duplicate', 'latest', 'old', 'stale']);
     const currentCheckpoint = fresh.matches.find((match) => match.kind === 'task-checkpoint');
     assert.equal(currentCheckpoint?.verification, 'caller-reported-unverified');
     assert.equal(currentCheckpoint?.citations.length, 1);
@@ -53,7 +53,7 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     assert.deepEqual(searchKnowledge(db, request, 'pinned'), fresh);
     assert.equal(searchKnowledge(db, request, 'later').freshness, 'primary-ref-moved');
     assert.equal(searchKnowledge(db, request, null).freshness, 'primary-ref-unavailable');
-    assert.ok(searchKnowledge(db, { ...request, history: true }).matches.some((match) => match.id === 'old'));
+    assert.ok(searchKnowledge(db, { ...request, history: false }).matches.some((match) => match.id === 'old'));
     assert.ok(searchKnowledge(db, { projectId: 'mine', query: 'Settling a card' }).matches.some((match) => match.id === 'duplicate'));
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'the OR and ???' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'frobnicator' }).matches, []);
@@ -64,8 +64,12 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     db.prepare("UPDATE knowledge_sections SET review_evidence=? WHERE id='reviewed'").run('{"method":"human-review"}');
     const reviewedQuery = { projectId: 'mine', query: 'invoice window' };
     assert.equal(searchKnowledge(db, reviewedQuery, 'pinned').matches[0]?.verification, 'human-review');
-    assert.deepEqual(searchKnowledge(db, reviewedQuery, 'moved').matches, []);
-    assert.deepEqual(searchKnowledge(db, reviewedQuery, null).matches, []);
+    const movedReviewed = searchKnowledge(db, reviewedQuery, 'moved').matches[0];
+    assert.equal(movedReviewed?.verification, 'human-review');
+    assert.equal(movedReviewed?.kind === 'project-section' && movedReviewed.freshness, 'primary-ref-moved');
+    const uncheckedReviewed = searchKnowledge(db, reviewedQuery, null).matches[0];
+    assert.equal(uncheckedReviewed?.verification, 'human-review');
+    assert.equal(uncheckedReviewed?.kind === 'project-section' && uncheckedReviewed.freshness, 'primary-ref-unchecked');
 
     db.prepare("UPDATE knowledge_projects SET branch='trunk'").run();
     assert.equal(searchKnowledge(db, request, 'pinned').freshness, 'primary-branch-changed');

@@ -31,9 +31,9 @@ Commands:
   extraction-delete Delete the proposal artifact while preserving its checkpoint
 
   refresh-configure  Explicitly select a registered project's local primary branch
-  refresh-provider-configure Grant scoped provider model and pinned-source consent
+  refresh-provider-configure Grant project-source consent for the global Codex model
   refresh-provider-disable Revoke scoped provider refresh consent
-  refresh-enqueue    Pin and queue a local read-only Git refresh
+  refresh-enqueue    Pin a read-only Git refresh; provider mode accepts explicit bounded paths
   refresh-inspect    Read scoped status, evidence and review
   refresh-retry      Explicitly retry a failed refresh
   knowledge-inspect  List current sections, recent jobs and review items

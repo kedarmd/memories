@@ -106,6 +106,12 @@ async function fullInventory(root: string, commit: string): Promise<Inventory> {
   return { changed: treeEntries(output), removed: [] };
 }
 
+async function scopedInventory(root: string, commit: string, paths: string[]): Promise<Inventory> {
+  const output = await git(root, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', commit, '--', ...paths]);
+  const selected = new Set(paths);
+  return { changed: treeEntries(output).filter(({ path }) => selected.has(path)), removed: [] };
+}
+
 async function incrementalInventory(root: string, base: string, commit: string): Promise<Inventory> {
   const output = await git(root, [
     'diff-tree', '--raw', '-r', '-z', '--no-commit-id', '--no-renames',
@@ -220,7 +226,7 @@ async function sourceContents(root: string, entries: Entry[]): Promise<Map<strin
   return sources;
 }
 
-export async function analyzeGit(root: string, commit: string, previous: GitSnapshot | null): Promise<GitSnapshot> {
+export async function analyzeGit(root: string, commit: string, previous: GitSnapshot | null, sourceScope?: string[]): Promise<GitSnapshot> {
   const real = await registeredRoot(root);
   await requireCommit(real, commit);
   if (previous?.coverage === 'complete' && previous.commit === commit) {
@@ -230,7 +236,10 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
   let mode: GitSnapshot['mode'] = previous ? 'fallback' : 'initial';
   let inventory: Inventory | undefined;
   const notes = ['Coverage refers to a bounded inventory of supported paths and lexical source observations. It does not verify runtime behavior.'];
-  if (previous?.coverage === 'complete' && oid.test(previous.commit)) {
+  if (sourceScope) {
+    inventory = await scopedInventory(real, commit, sourceScope);
+    mode = 'initial';
+  } else if (previous?.coverage === 'complete' && oid.test(previous.commit)) {
     try {
       await git(real, ['merge-base', '--is-ancestor', previous.commit, commit]);
       inventory = await incrementalInventory(real, previous.commit, commit);
@@ -241,6 +250,11 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
     }
   }
   inventory ??= await fullInventory(real, commit);
+  if (sourceScope) {
+    const scope = new Set(sourceScope);
+    inventory.changed = inventory.changed.filter(({ path }) => scope.has(path));
+    inventory.removed = inventory.removed.filter((path) => scope.has(path));
+  }
   const sections = new Map<string, KnowledgeSection>();
   if (mode === 'incremental') {
     const affected = new Set([...inventory.removed, ...inventory.changed.map(({ path }) => path)]);
@@ -255,17 +269,25 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
     const category = categoryOf(entry.path);
     return category ? [{ ...entry, category }] : [];
   });
+  let coverage: GitSnapshot['coverage'] = 'complete';
+  if (sourceScope && sourceScope.some((path) => !supported.some((entry) => entry.path === path))) {
+    coverage = 'partial';
+    notes.push('Some explicitly selected paths are absent, unsupported, or outside the bounded regular-file inventory.');
+  }
   const eligible = supported.filter(({ mode, path }) => (mode === '100644' || mode === '100755') && Buffer.byteLength(path) <= 300);
   const chosen = eligible.slice(0, Math.max(0, maxSections - sections.size));
   const sources = await sourceContents(real, chosen);
-  let coverage: GitSnapshot['coverage'] = 'complete';
-  if (chosen.length !== supported.length) {
+  if (!sourceScope && chosen.length !== supported.length) {
     coverage = 'partial';
     notes.push('Supported paths exceeded inventory limits or included paths or object modes outside the regular-file scope.');
   }
   if (chosen.some(({ blob }) => !sources.has(blob))) {
     coverage = 'partial';
     notes.push('Some supported source texts exceeded byte limits or were non-text.');
+  }
+  if (sourceScope) {
+    coverage = 'partial';
+    notes.push('Analysis is limited to the explicitly selected source paths. It does not describe the whole repository.');
   }
   for (const { path, blob, category } of chosen) {
     const source = sources.get(blob);

@@ -148,6 +148,7 @@ export const refreshJobs = sqliteTable('refresh_jobs', {
   baseJob: text('base_job'),
   providerConsent: text('provider_consent'),
   providerProposal: text('provider_proposal'),
+  sourceScope: text('source_scope'),
   status: text('status').notNull(),
   attempts: integer('attempts').notNull().default(0),
   snapshot: text('snapshot'),

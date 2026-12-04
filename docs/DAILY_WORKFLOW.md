@@ -80,21 +80,24 @@ Inspect a section by passing its `sectionId` with the project ID to `knowledge-i
 
 Start and resume use the task objective to search the project's current sections. Search is lexical and uses shared terms and stems, so narrow domain words from a file name or project vocabulary often work best. Results include freshness at the observed local ref. A moved or unavailable ref calls for checking the source before relying on the snapshot. An empty result means the query found no eligible lexical matches.
 
-Supply `taskId` to include the latest saved checkpoint from that exact task when it matches. Set `history` to `true` to include matching older checkpoints for that task. Treat their content and citations as caller-reported. Use `task-briefing` for continuation without project search, and `task-load` for a bounded chronological packet. Checkpoint saves and compaction remain explicit.
+Supply `taskId` to search saved checkpoints from that exact task. Matching older checkpoints remain available alongside newer records, with caller-reported and historical freshness labels. The result limit bounds returned context. Use `task-briefing` for continuation without project search, and `task-load` for a bounded chronological packet. Checkpoint saves and compaction remain explicit.
 
 ### Provider-backed technical proposals
 
 Use an absolute canonical worktree path when registering the project. After the developer approves the exact project, model, and categories, explicitly grant refresh consent and request provider mode:
 
 ```sh
-printf '%s\n' '{"projectId":"example","provider":"codex-cli","model":"APPROVED_MODEL","consentCategories":["pinned-repository-source"]}' | memories refresh-provider-configure
+printf '%s\n' '{"provider":"codex-cli","model":"APPROVED_MODEL","consentCategories":[],"enabled":true}' | memories executor-configure
+printf '%s\n' '{"projectId":"example","provider":"codex-cli","consentCategories":["pinned-repository-source"]}' | memories refresh-provider-configure
 printf '%s\n' '{"projectId":"example","mode":"provider"}' | memories refresh-enqueue
 printf '%s\n' '{"projectId":"example","jobId":"JOB_ID"}' | memories refresh-inspect
 ```
 
-The existing headless executor sends bounded redacted excerpts from the pinned commit. The attempt manifest records supplied paths, blob IDs, line ranges, hashes, and omissions. Incremental provider input focuses on changed supported files. Enable `historical-decision-proposals` as the second consent category only if the developer also approves sending brief reported decision text associated with supplied file evidence. Ordinary checkpoint text, session history, and working files stay outside the input. Best-effort redaction and bounded sampling still require choosing an appropriate repository for provider use.
+Refresh uses the single globally configured Codex model. The global executor can be configured with an empty category list when only repository refresh is approved. Project consent authorizes only the selected repository-source categories. Changing or disabling the global model revokes incompatible project grants and drains an active refresh. Revoking one project's grant leaves other project grants intact. The existing headless executor sends bounded redacted excerpts from the pinned commit. The attempt manifest records supplied paths, blob IDs, line ranges, hashes, and omissions. Incremental provider input focuses on changed supported files. Enable `historical-decision-proposals` as the second project consent category only if the developer also approves sending brief reported decision text associated with supplied file evidence. Ordinary checkpoint text, session history, and working files stay outside the input. Best-effort redaction and bounded sampling still require choosing an appropriate repository for provider use.
 
-Inspect the output as `proposed-unverified`. Citation validation checks the supplied evidence identity and line bounds. A human reviewer verifies technical claims against the pinned source, then accepts with `reviewer` and `rationale` or dismisses the proposal. Accepted sections identify the reviewer and cited ranges. Search excludes reviewed sections when their pinned commit is stale, and section inspection remains available with a freshness label. Semantic observations flag potential conflicts for consideration and leave the historical decision intact, even when technical sections are accepted. Model sampling and cross-file dependency limits can leave relevant semantics uncovered.
+For a larger repository whose whole supported inventory exceeds local bounds, provide up to 240 explicit tracked paths on the provider refresh request. The result remains partial and only describes those paths. It does not advance the whole-repository verified marker. Inspect and review the proposal against its pinned commit.
+
+Inspect the output as `proposed-unverified`. Citation validation checks the supplied evidence identity and line bounds. A human reviewer verifies technical claims against the pinned source, then accepts with `reviewer` and `rationale` or dismisses the proposal. Accepted sections identify the reviewer and cited ranges. Search retains reviewed sections after unrelated commits and reports moved or unchecked freshness. Semantic observations flag potential conflicts for consideration and leave the historical decision intact, even when technical sections are accepted. Model sampling and cross-file dependency limits can leave relevant semantics uncovered.
 
 Revoke with `refresh-provider-disable` and `projectId`. A revoked or uncertain attempt cannot publish. Use explicit local mode for the deterministic workflow at any time. Provider failures never switch modes automatically.
 

@@ -46,7 +46,7 @@ test('provider-backed refresh runs through the real shared worker and requires s
 import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 const args=process.argv.slice(2);
-if (args[0] !== 'exec' || args[args.indexOf('--model')+1] !== 'fixture-repository-model') process.exit(7);
+if (args[0] !== 'exec' || !['fixture-repository-model','replacement-global-model'].includes(args[args.indexOf('--model')+1])) process.exit(7);
 if (readdirSync(process.cwd()).length) process.exit(8);
 let prompt='';
 for await (const bytes of process.stdin) prompt+=bytes;
@@ -96,6 +96,8 @@ writeFileSync(output,JSON.stringify(proposal));
   writeFileSync(join(repo, '.env'), `api_key=${secret}\n`);
   git('add', '.env', 'billing.ts');
   git('commit', '-m', 'Initial billing evidence');
+  const otherRepo = join(temp, 'other-repo');
+  execFileSync('git', ['worktree', 'add', '-b', 'other-project', otherRepo, 'main'], { cwd: repo, stdio: 'ignore' });
   const first = git('rev-parse', 'HEAD');
   const blob = git('rev-parse', 'HEAD:billing.ts');
   writeFileSync(join(repo, 'billing.ts'), 'export const fixtureDirtyBilling = true;\n');
@@ -105,7 +107,8 @@ writeFileSync(output,JSON.stringify(proposal));
   const task = { ...scope, taskId: 'isolated-task' };
   const other = { projectId: 'other-provider-fixture' };
   await client.call('register-project', { id: scope.projectId, name: 'Provider fixture', gitRoot: repo });
-  await client.call('register-project', { id: other.projectId, name: 'Other project' });
+  await client.call('register-project', { id: other.projectId, name: 'Other project', gitRoot: otherRepo });
+  await client.call('refresh-configure', { ...other, branch: 'main' });
   await client.call('refresh-configure', { ...scope, branch: 'main' });
   await client.call('task-create', { ...scope, id: task.taskId, objective: 'Test checkpoint isolation' });
   const checkpoint = await client.call('checkpoint-save', {
@@ -114,18 +117,22 @@ writeFileSync(output,JSON.stringify(proposal));
   }) as { id: string };
   const providerInput = { ...scope, mode: 'provider' };
   await client.call('executor-configure', {
-    provider: 'codex-cli', model: 'other-checkpoint-model', consentCategories: ['checkpoint-text'], enabled: true,
+    provider: 'codex-cli', model: 'fixture-repository-model', consentCategories: [], enabled: true,
   });
   await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
   assert.equal(existsSync(received), false, 'checkpoint provider consent never starts project inference');
-  await client.call('executor-disable');
-  const configure = (shareDecisions = false) => client.call('refresh-provider-configure', {
-    ...scope, provider: 'codex-cli', model: 'fixture-repository-model',
+  const configure = (shareDecisions = false, model = 'fixture-repository-model') => client.call('refresh-provider-configure', {
+    ...scope, provider: 'codex-cli', model,
     consentCategories: shareDecisions
       ? ['pinned-repository-source', 'historical-decision-proposals']
       : ['pinned-repository-source'],
   });
   await configure();
+  const secondProjectWrongModel = client.call('refresh-provider-configure', {
+    ...other, provider: 'codex-cli', model: 'unapproved-project-model', consentCategories: ['pinned-repository-source'],
+  });
+  await assert.rejects(secondProjectWrongModel, /globally configured/i);
+  await client.call('refresh-provider-configure', { ...other, provider: 'codex-cli', consentCategories: ['pinned-repository-source'] });
   await assert.rejects(client.call('extraction-enqueue', {
     ...task, checkpointId: checkpoint.id, idempotencyKey: 'consent-scope',
   }), /consent|authorize|config|disabled/i);
@@ -214,14 +221,35 @@ writeFileSync(output,JSON.stringify(proposal));
     const current = JSON.parse(readFileSync(received, 'utf8')) as { mode: string };
     return current.mode === 'block' ? current : undefined;
   }, 'the blocked provider fixture to receive its input');
-  await client.call('refresh-provider-disable', scope);
+  await client.call('refresh-provider-disable', other);
+  assert.equal((await inspect(running)).status, 'running', 'revoking another project does not revoke this grant');
+  await client.call('refresh-provider-configure', { ...other, provider: 'codex-cli', consentCategories: ['pinned-repository-source'] });
+  const queuedOtherProject = await client.call('refresh-enqueue', { ...other, mode: 'provider' }) as RefreshRequest;
+  assert.equal((await client.call('refresh-inspect', { ...other, jobId: queuedOtherProject.jobId }) as RefreshResult).status, 'queued');
+  await client.call('executor-configure', {
+    provider: 'codex-cli', model: 'replacement-global-model', consentCategories: [], enabled: true,
+  });
   const revoked = await terminal(running);
   assert.equal(revoked.status, 'review-required', JSON.stringify(revoked));
   assert.ok(!revoked.providerProposal, 'a revoked attempt never contributes content');
+  assert.equal((await client.call('refresh-inspect', { ...other, jobId: queuedOtherProject.jobId }) as RefreshResult).status, 'review-required',
+    'a global model change invalidates queued provider work across projects');
   await assert.rejects(client.call('refresh-enqueue', providerInput), /consent|authorize|provider/i);
+  await assert.rejects(client.call('refresh-enqueue', { ...other, mode: 'provider' }), /consent|authorize|provider/i);
+  await assert.rejects(client.call('refresh-provider-configure', {
+    ...scope, provider: 'codex-cli', model: 'fixture-repository-model', consentCategories: ['pinned-repository-source'],
+  }), /globally configured/i);
+
+  await client.call('executor-disable');
+  await assert.rejects(client.call('refresh-provider-configure', {
+    ...scope, provider: 'codex-cli', consentCategories: ['pinned-repository-source'],
+  }), /global Codex/i);
 
   // Kill the owning core after the same isolated executor actually receives the prompt.
-  await configure(true);
+  await client.call('executor-configure', {
+    provider: 'codex-cli', model: 'replacement-global-model', consentCategories: [], enabled: true,
+  });
+  await configure(true, 'replacement-global-model');
   writeFileSync(behavior, 'crash');
   const interrupted = await enqueue();
   const { pid: providerPid } = await waitFor(async () => {

@@ -29,6 +29,7 @@ type Job = {
   error: string | null;
   provider_consent: string | null;
   provider_proposal: string | null;
+  source_scope: string | null;
 };
 
 type ProviderSettings = { model: string; categories: string; version: string };
@@ -82,8 +83,11 @@ export class KnowledgeStore {
       .get(projectId) as ProviderSettings | undefined;
   }
 
-  configureProvider(raw: unknown) {
-    const { projectId, model, consentCategories } = configureRefreshProvider.parse(raw);
+  configureProvider(raw: unknown, executor: { model: string; selectionVersion: string } | null) {
+    const { projectId, model: requestedModel, consentCategories } = configureRefreshProvider.parse(raw);
+    if (!executor) throw new Error('Configure the global Codex provider/model before granting project-source consent');
+    if (requestedModel && requestedModel !== executor.model) throw new Error('Project refresh must use the globally configured executor model');
+    const model = executor.model;
     const settings = this.#settings(projectId);
     if (!settings) throw new Error('Configure the primary branch before granting repository-source consent');
     const identity = repositoryIdentity(settings.git_root);
@@ -91,13 +95,13 @@ export class KnowledgeStore {
       const existing = this.#provider(projectId);
       const grant: RepositoryGrant = { categories: consentCategories, identity };
       const categories = JSON.stringify(grant);
-      const changed = existing?.model !== model || existing.categories !== categories;
-      const version = changed ? randomUUID() : existing.version;
+      const changed = existing?.model !== model || existing.categories !== categories || existing.version !== executor.selectionVersion;
+      const version = changed ? executor.selectionVersion : existing.version;
       if (changed) {
         this.#db.prepare(`INSERT INTO refresh_provider_settings(project_id,model,categories,version) VALUES(?,?,?,?)
           ON CONFLICT(project_id) DO UPDATE SET model=excluded.model,categories=excluded.categories,version=excluded.version`)
           .run(projectId, model, categories, version);
-        this.#revokeProviderJobs(projectId);
+        this.#revokeProviderJobs(projectId, 'Project source consent or global executor changed');
       }
       return { projectId, provider: 'codex-cli', model, consentCategories, consentVersion: version, changed };
     }).immediate();
@@ -107,23 +111,32 @@ export class KnowledgeStore {
     const { projectId } = projectScope.parse(raw);
     return this.#db.transaction(() => {
       this.#db.prepare('DELETE FROM refresh_provider_settings WHERE project_id=?').run(projectId);
-      this.#revokeProviderJobs(projectId);
+      this.#revokeProviderJobs(projectId, 'Project repository-source consent was revoked');
       return { projectId, enabled: false };
     }).immediate();
   }
 
-  #revokeProviderJobs(projectId: string) {
+  executorChanged(configuration: { model: string; selectionVersion: string } | null, excludedProject?: string) {
+    const grants = this.#db.prepare('SELECT project_id,model,version FROM refresh_provider_settings').all() as Array<{project_id: string; model: string; version: string}>;
+    for (const grant of grants) {
+      if (grant.project_id !== excludedProject && configuration && grant.model === configuration.model && grant.version === configuration.selectionVersion) continue;
+      this.#db.prepare('DELETE FROM refresh_provider_settings WHERE project_id=?').run(grant.project_id);
+      this.#revokeProviderJobs(grant.project_id, configuration ? 'Global executor model changed' : 'Global executor was disabled');
+    }
+  }
+
+  #revokeProviderJobs(projectId: string, reason: string) {
     const jobs = this.#db.prepare(`SELECT * FROM refresh_jobs WHERE project_id=?
       AND provider_consent IS NOT NULL AND status IN ('queued','running')`).all(projectId) as Job[];
     for (const job of jobs) {
-      const reason = 'Repository-source consent changed or was revoked. Inspect this job and request a new refresh explicitly.';
-      if (job.status === 'running') this.#finishAttempt(job, 'review-required', reason);
-      this.#markReview(job, reason);
+      const message = `${reason}. Inspect this job and request a new refresh explicitly.`;
+      if (job.status === 'running') this.#finishAttempt(job, 'review-required', message);
+      this.#markReview(job, message);
     }
   }
 
   async enqueue(raw: unknown, cancelled: () => boolean) {
-    const { projectId, mode = 'local' } = requestRefresh.parse(raw);
+    const { projectId, mode = 'local', paths } = requestRefresh.parse(raw);
     const grant = mode === 'provider' ? this.#provider(projectId) : undefined;
     const consent = grant?.version ?? null;
     if (mode === 'provider' && !grant) throw new Error('Explicit repository-source consent is required for provider refresh');
@@ -140,7 +153,7 @@ export class KnowledgeStore {
         throw new Error('Repository identity or source consent changed');
       }
       const pending = this.#db.prepare(`SELECT id FROM refresh_jobs WHERE project_id=? AND revision=? AND commit_id IS ?
-        AND provider_consent IS ? AND (status IN ('queued','running')
+        AND source_scope IS ? AND provider_consent IS ? AND (status IN ('queued','running')
           OR (provider_proposal IS NOT NULL AND (
             (status='review-required' AND base_job IS ?)
             OR (status='completed' AND commit_id IS ? AND (id IS ? OR EXISTS (
@@ -148,13 +161,13 @@ export class KnowledgeStore {
                 AND json_extract(k.review_evidence,'$.jobId')=refresh_jobs.id
             )))
           )))
-        ORDER BY created_at DESC LIMIT 1`).get(projectId, current.revision, commit, consent, current.verified_job, current.verified_commit, current.verified_job) as {id: string} | undefined;
+        ORDER BY created_at DESC LIMIT 1`).get(projectId, current.revision, commit, paths ? JSON.stringify(paths) : null, consent, current.verified_job, current.verified_commit, current.verified_job) as {id: string} | undefined;
       if (pending) return this.inspectJob({ projectId, jobId: pending.id });
       this.#checkQueue();
       const jobId = `refresh_${randomUUID()}`;
-      this.#db.prepare(`INSERT INTO refresh_jobs(id,project_id,branch,revision,commit_id,status,error,created_at,provider_consent)
-        VALUES(?,?,?,?,?,?,?,?,?)`).run(jobId, projectId, current.branch, current.revision, commit, commit ? 'queued' : 'failed',
-        commit ? null : 'Cannot resolve the configured local branch to a commit. Check the registered workspace and branch, then retry.', new Date().toISOString(), consent);
+      this.#db.prepare(`INSERT INTO refresh_jobs(id,project_id,branch,revision,commit_id,status,error,created_at,provider_consent,source_scope)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(jobId, projectId, current.branch, current.revision, commit, commit ? 'queued' : 'failed',
+        commit ? null : 'Cannot resolve the configured local branch to a commit. Check the registered workspace and branch, then retry.', new Date().toISOString(), consent, paths ? JSON.stringify(paths) : null);
       return this.inspectJob({ projectId, jobId });
     }).immediate();
   }
@@ -180,6 +193,7 @@ export class KnowledgeStore {
     return {
       jobId: job.id, projectId: job.project_id, branch: job.branch, pinnedCommit: job.commit_id,
       mode: job.provider_consent ? 'provider' : 'local',
+      sourceScope: job.source_scope ? JSON.parse(job.source_scope) as string[] : null,
       providerProposal,
       semanticReconciliation: providerProposal?.observations.length ? 'proposed-unverified' : null,
       status: job.status, attemptCount: job.attempts, error: job.error, evidence: snapshot ? evidence : null,
@@ -256,16 +270,17 @@ export class KnowledgeStore {
       const previous: GitSnapshot | null = settings.verified_commit && settings.verified_branch === job.branch
         ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: acceptedNotes, sections: this.#sections(job.project_id) }
         : null;
-      const snapshot = await analyzeGit(settings.git_root, job.commit_id, previous);
+      const sourceScope = job.source_scope ? JSON.parse(job.source_scope) as string[] : undefined;
+      const snapshot = await analyzeGit(settings.git_root, job.commit_id, previous, sourceScope);
       const ref = await pinPrimary(settings.git_root, job.branch).catch(() => null);
       return this.#db.transaction(() => {
         this.#assertCurrent(job, 'running');
         const reason = ref !== job.commit_id ? 'Primary ref moved or became unavailable during analysis.'
-          : snapshot.coverage === 'partial' ? 'Evidence coverage is partial.'
+          : snapshot.coverage === 'partial' && !sourceScope ? 'Evidence coverage is partial.'
           : snapshot.mode === 'fallback' || settings.verified_commit && settings.verified_branch !== job.branch
             ? 'Previous evidence could not be carried forward by ancestry on the configured branch.'
             : this.#decisionReview(job.project_id, previous, snapshot);
-        if (job.provider_consent && ref === job.commit_id && snapshot.coverage === 'complete') {
+        if (job.provider_consent && ref === job.commit_id && (snapshot.coverage === 'complete' || Boolean(sourceScope))) {
           if (this.#provider(job.project_id)?.version !== job.provider_consent) throw new Error('Repository-source consent changed');
           const priorBlobs = new Map(previous?.sections.map(({ citation }) => [citation.path, citation.blob]));
           if (!snapshot.sections.some(({ citation }) => snapshot.mode !== 'incremental' || priorBlobs.get(citation.path) !== citation.blob)) {
@@ -326,9 +341,11 @@ export class KnowledgeStore {
     const job = this.#job(projectId, jobId);
     const settings = this.#settings(projectId);
     const consent = this.#provider(projectId);
+    const selection = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as {provider: string; model: string} | undefined;
     const attempt = this.#db.prepare(`SELECT * FROM refresh_attempts WHERE job_id=? AND runner_id=?
       AND status='running' AND runner_active=1`).get(jobId, attemptId) as Runner | undefined;
-    if (!job?.commit_id || !job.snapshot || !settings || !consent || consent.version !== job.provider_consent || !attempt) {
+    if (!job?.commit_id || !job.snapshot || !settings || !consent || consent.version !== job.provider_consent || !attempt ||
+        selection?.provider !== 'codex-cli' || selection.model !== consent.model) {
       throw new Error('Refresh attempt or repository-source consent is no longer active');
     }
     this.#assertCurrent(job, 'running');
@@ -531,12 +548,15 @@ export class KnowledgeStore {
         .run(resolution, rationale, new Date().toISOString(), reviewId);
       if (result.changes !== 1) throw new Error('Review item was already resolved');
       if (resolution === 'accept') {
+        if (job.status === 'review-required' && !job.provider_proposal && JSON.parse(job.snapshot ?? 'null').coverage !== 'complete') {
+          throw new Error('Partial local evidence cannot replace the verified repository snapshot');
+        }
         if (job.provider_consent && (!job.provider_proposal || !reviewer)) {
           throw new Error('Provider acceptance requires a validated proposal and an identified reviewer');
         }
         this.#assertCurrent(job, 'review-required');
         const snapshot = JSON.parse(job.snapshot ?? 'null') as GitSnapshot;
-        this.#publish(job, snapshot, `Explicit review: ${rationale}`);
+        if (snapshot.coverage === 'complete') this.#publish(job, snapshot, `Explicit review: ${rationale}`);
         if (job.provider_proposal && reviewer) {
           this.#publishReviewedSections(job, JSON.parse(job.provider_proposal) as RefreshProposal, reviewer, rationale);
         }

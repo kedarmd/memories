@@ -92,6 +92,13 @@
       "when": 1796239853994,
       "tag": "0012_amazing_spencer_smythe",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796418593342,
+      "tag": "0013_equal_power_man",
+      "breakpoints": true
     }
   ]
 }

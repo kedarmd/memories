@@ -359,10 +359,9 @@ async function runCore(root: string): Promise<void> {
       }
     })();
   };
-  const stopActiveExecutorForConsentChange = async (refreshProjectId?: string) => {
-    if (!activeRunner?.pid || !activeRunnerScope || activeRunnerScope.refreshProjectId !== refreshProjectId) return;
+  const drainActiveExecutorForConsentChange = async () => {
+    if (!activeRunner?.pid) return;
     const pid = activeRunner.pid;
-    if (refreshProjectId && store.knowledge.runnerMatches(activeRunnerScope.attemptId, pid)) return;
     const startTime = activeRunnerStartTime;
     if (!startTime) { workerUnsafe = true; throw new Error('Active executor identity is unavailable; refusing consent revocation without confirmed cleanup'); }
     try {
@@ -376,6 +375,15 @@ async function runCore(root: string): Promise<void> {
         throw new Error('Executor process group did not drain after consent revocation');
       }
     }
+  };
+  const stopActiveExecutorForConsentChange = async (refreshProjectId?: string, allRefresh = false) => {
+    if (!activeRunnerScope?.refreshProjectId) return;
+    if (!allRefresh && activeRunnerScope.refreshProjectId !== refreshProjectId) return;
+    await drainActiveExecutorForConsentChange();
+  };
+  const stopActiveCheckpointExecutorForConsentChange = async () => {
+    if (!activeRunnerScope || activeRunnerScope.refreshProjectId !== undefined) return;
+    await drainActiveExecutorForConsentChange();
   };
   const handle = async (socket: Socket, line: string) => {
     let id = 'invalid';
@@ -407,6 +415,7 @@ async function runCore(root: string): Promise<void> {
       if (cancelled.delete(id)) throw Object.assign(new Error('Request cancelled before operation commit'), { code: 'cancelled' });
       let revokeActiveExecutor = false;
       let revokeRefreshProjectId: string | undefined;
+      let revokeRefreshAll = false;
       const result = await Effect.runPromise(Effect.tryPromise({
         try: async () => {
           switch (request.op) {
@@ -421,15 +430,22 @@ async function runCore(root: string): Promise<void> {
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
                 const prior = store.executorConfiguration();
+                const priorSelection = store.executorSelection();
                 const configured = store.configureExecutor(request.input);
                 revokeActiveExecutor = Boolean(prior && prior.consentVersion !== configured.consentVersion);
+                const selection = store.executorSelection();
+                store.knowledge.executorChanged(selection);
+                revokeRefreshAll = priorSelection?.selectionVersion !== selection?.selectionVersion;
                 return configured;
               });
             }
             case 'executor-disable': {
               return withInvocationGate(endpoint.root, () => {
                 revokeActiveExecutor = true;
-                return store.disableExecutor();
+                const disabled = store.disableExecutor();
+                store.knowledge.executorChanged(null);
+                revokeRefreshAll = true;
+                return disabled;
               });
             }
             case 'extraction-enqueue': {
@@ -443,7 +459,7 @@ async function runCore(root: string): Promise<void> {
             }
             case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
             case 'refresh-provider-configure': return withInvocationGate(endpoint.root, () => {
-              const configured = store.knowledge.configureProvider(request.input);
+              const configured = store.knowledge.configureProvider(request.input, store.executorSelection());
               if (configured.changed) revokeRefreshProjectId = configured.projectId;
               return configured;
             });
@@ -469,7 +485,8 @@ async function runCore(root: string): Promise<void> {
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
-      if (revokeActiveExecutor || revokeRefreshProjectId) await stopActiveExecutorForConsentChange(revokeRefreshProjectId);
+      if (revokeActiveExecutor || revokeRefreshProjectId || revokeRefreshAll) await stopActiveExecutorForConsentChange(revokeRefreshProjectId, revokeRefreshAll);
+      if (revokeActiveExecutor) await stopActiveCheckpointExecutorForConsentChange();
       if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;

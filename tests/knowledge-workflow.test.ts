@@ -147,7 +147,7 @@ test('incomplete evidence and unresolved refs preserve the accepted marker', asy
   await store.knowledge.runNext();
   const review = { ...scope, reviewId: queued.jobId, rationale: 'Review of the fixture scope.' };
   assert.equal(store.knowledge.inspectJob({ ...scope, jobId: queued.jobId })?.status, 'review-required');
-  await assert.rejects(store.knowledge.resolve({ ...review, resolution: 'accept' }, () => false), /Invalid refresh evidence/);
+  await assert.rejects(store.knowledge.resolve({ ...review, resolution: 'accept' }, () => false), /Partial local evidence/);
   assert.equal((await store.knowledge.resolve({ ...review, resolution: 'dismiss' }, () => false))?.status, 'dismissed');
   assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, first);
 
@@ -253,4 +253,43 @@ test('branch reconfiguration during analysis prevents publication by a stale att
   assert.equal(outcome?.status, 'failed');
   assert.equal(outcome?.attemptCount, 1);
   assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, first);
+});
+
+test('explicit pinned path scope reaches bounded provider work after repository inventory limits', async (t) => {
+  const { data, repo, git, commit } = fixture(t);
+  for (let index = 0; index < 245; index += 1) {
+    writeFileSync(join(repo, `module-${String(index).padStart(3, '0')}.ts`), `export const module${index} = ${index};\n`);
+  }
+  writeFileSync(join(repo, 'oversized.ts'), `export const oversized = '${'x'.repeat(100_000)}';\n`);
+  git('add', '.');
+  git('commit', '-m', 'Large bounded inventory');
+  const pinned = git('rev-parse', 'HEAD');
+  const store = new MemoriesStore(data);
+  t.after(() => store.close());
+  const scope = { projectId: 'large-repository' };
+  store.registerProject({ id: scope.projectId, name: 'Large repository', gitRoot: repo });
+  store.knowledge.configure({ ...scope, branch: 'main' });
+  store.configureExecutor({ provider: 'codex-cli', model: 'fixture-model', consentCategories: [], enabled: true });
+  store.knowledge.configureProvider({ ...scope, provider: 'codex-cli', consentCategories: ['pinned-repository-source'] }, store.executorSelection());
+
+  const full = await store.knowledge.enqueue(scope, () => false);
+  assert.ok(full);
+  await store.knowledge.runNext();
+  const fullState = store.knowledge.inspectJob({ ...scope, jobId: full.jobId });
+  assert.ok(fullState);
+  assert.equal(fullState.status, 'review-required');
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, null);
+
+  const selected = 'module-244.ts';
+  const bounded = await store.knowledge.enqueue({ ...scope, mode: 'provider', paths: [selected] }, () => false);
+  assert.ok(bounded);
+  const runner = await store.knowledge.runNext();
+  assert.equal(typeof runner, 'object');
+  const boundedState = store.knowledge.inspectJob({ ...scope, jobId: bounded.jobId }) as unknown as { sourceScope: string[]; evidence: { coverage: string; notes: string[] }; pinnedCommit: string };
+  assert.ok(boundedState);
+  assert.deepEqual(boundedState.sourceScope, [selected]);
+  assert.equal(boundedState.evidence.coverage, 'partial');
+  assert.match(boundedState.evidence.notes.join(' '), /explicitly selected source paths/);
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, null);
+  assert.equal(boundedState.pinnedCommit, pinned);
 });

@@ -35,11 +35,14 @@ export type GitSnapshot = {
   sections: KnowledgeSection[];
 };
 
-export const requestRefresh = projectScope.extend({ mode: z.enum(['local', 'provider']).optional() });
+export const requestRefresh = projectScope.extend({
+  mode: z.enum(['local', 'provider']).optional(),
+  paths: z.array(z.string().trim().min(1).max(300)).min(1).max(240).optional(),
+}).refine(({ paths }) => !paths || new Set(paths).size === paths.length, 'Refresh paths must be unique');
 
 export const configureRefreshProvider = projectScope.extend({
   provider: z.literal('codex-cli'),
-  model: z.string().trim().min(1).max(160),
+  model: z.string().trim().min(1).max(160).optional(),
   consentCategories: z.union([
     z.tuple([z.literal('pinned-repository-source')]),
     z.tuple([z.literal('pinned-repository-source'), z.literal('historical-decision-proposals')]),

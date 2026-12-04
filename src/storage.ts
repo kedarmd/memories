@@ -62,7 +62,7 @@ export const associateSessionInput = z.object({
 export const configureExecutorInput = z.object({
   provider: z.literal('codex-cli'),
   model: safeText(120),
-  consentCategories: z.array(z.enum(['checkpoint-text', 'source-reference-metadata', 'repository-source-files'])).min(1).max(3),
+  consentCategories: z.array(z.enum(['checkpoint-text', 'source-reference-metadata', 'repository-source-files'])).max(3),
   enabled: z.literal(true),
 }).strict();
 export const enqueueExtractionInput = z.object({ projectId: idSchema, taskId: idSchema, checkpointId: idSchema, idempotencyKey: idSchema }).strict();
@@ -353,6 +353,13 @@ export class MemoriesStore {
     const categories = JSON.parse(String(row.consent_categories)) as string[];
     const version = createHash('sha256').update(JSON.stringify(['codex-cli', String(row.model), [...categories].sort()])).digest('hex');
     return { provider: 'codex-cli', model: String(row.model), enabled: true, consentCategories: categories, consentVersion: version };
+  }
+
+  executorSelection(): { provider: 'codex-cli'; model: string; selectionVersion: string } | null {
+    const row = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
+    if (!row || row.provider !== 'codex-cli') return null;
+    const model = String(row.model);
+    return { provider: 'codex-cli', model, selectionVersion: createHash('sha256').update(JSON.stringify([row.provider, model])).digest('hex') };
   }
 
   enqueueExtraction(raw: unknown): Record<string, unknown> {

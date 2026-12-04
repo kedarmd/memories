@@ -57,9 +57,8 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
       FROM knowledge_fts JOIN knowledge_sections s
         ON s.project_id=knowledge_fts.project_id AND s.id=knowledge_fts.section_id
       WHERE knowledge_fts MATCH ? AND s.project_id=?
-        AND (s.review_evidence IS NULL OR json_extract(s.citation,'$.commit')=?)
-      ORDER BY lexical, s.id LIMIT 24
-    `).all(sectionMatch, input.projectId, freshness === 'at-observed-primary' ? currentPrimaryCommit : null) as SectionRow[] : [];
+      ORDER BY CASE WHEN json_extract(s.citation,'$.commit')=? THEN 0 ELSE 1 END, lexical, s.id LIMIT 24
+    `).all(sectionMatch, input.projectId, currentPrimaryCommit ?? '') as SectionRow[] : [];
 
     const match = terms.map((term) => `"${term}"`).join(' OR ');
     const checkpointRows = match && input.taskId ? db.prepare(`
@@ -68,13 +67,8 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
         bm25(knowledge_task_fts, 0, 2, 1) AS lexical
       FROM knowledge_task_fts JOIN checkpoints c ON c.id=knowledge_task_fts.checkpoint_id
       WHERE knowledge_task_fts MATCH ? AND c.project_id=? AND c.task_id=? AND c.status='saved'
-        AND (? OR c.id = (
-          SELECT newest.id FROM checkpoints newest
-          WHERE newest.project_id=c.project_id AND newest.task_id=c.task_id AND newest.status='saved'
-          ORDER BY newest.created_at DESC, newest.id LIMIT 1
-        ))
       ORDER BY lexical, c.created_at DESC, c.id LIMIT 24
-    `).all(match, input.projectId, input.taskId, input.history ? 1 : 0) as CheckpointRow[] : [];
+    `).all(match, input.projectId, input.taskId) as CheckpointRow[] : [];
 
     const ranked = [
       ...sectionRows.map(({ lexical, review_evidence, ...row }) => {
@@ -82,7 +76,12 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
         return { lexical, item: {
           kind: 'project-section' as const, ...row, documentId: row.category, citation, verification: review_evidence ? 'human-review' as const : 'git-tree' as const,
           reviewEvidence: review_evidence ? JSON.parse(review_evidence) as unknown : null,
-          freshness: citation.commit === primary?.verified_commit ? freshness : 'citation-commit-mismatch',
+          freshness: review_evidence
+            ? currentPrimaryCommit === null || currentPrimaryCommit === undefined ? 'primary-ref-unchecked'
+              : citation.commit === currentPrimaryCommit ? 'at-observed-primary' : 'primary-ref-moved'
+            : citation.commit === currentPrimaryCommit && primary?.verified_commit === currentPrimaryCommit
+              ? freshness
+              : citation.commit === primary?.verified_commit ? freshness : 'citation-commit-mismatch',
         } };
       }),
       ...checkpointRows.map((row) => {
@@ -95,6 +94,7 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
             createdAt: row.created_at, coverage: JSON.parse(row.coverage) as unknown,
             citations: sources.slice(0, 3), omittedCitationCount: Math.max(0, sources.length - 3),
             verification: 'caller-reported-unverified' as const,
+            freshness: 'historical-task-record' as const,
           },
         };
       }),
