@@ -608,6 +608,67 @@ export class KnowledgeStore {
     };
   }
 
+  inspectStored(raw: unknown) {
+    const { projectId, sectionId } = knowledgeInspect.parse(raw);
+    if (!this.#db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new Error('Unknown project');
+    const settings = this.#settings(projectId);
+    const branchChanged = Boolean(settings?.verified_commit && settings.branch !== settings.verified_branch);
+    const sections = this.#sections(projectId);
+    const reviewed = this.#db.prepare(`SELECT id,category,markdown,citation,review_evidence AS reviewEvidence
+      FROM knowledge_sections WHERE project_id=? AND review_evidence IS NOT NULL ORDER BY category,id`)
+      .all(projectId) as Array<{id: string; category: KnowledgeSection['category']; markdown: string; citation: string; reviewEvidence: string}>;
+    const reviewedSections = reviewed.map((row) => {
+      const citation = JSON.parse(row.citation) as KnowledgeSection['citation'];
+      return { ...row, title: /^#{1,6}\s+(.+)$/mu.exec(row.markdown)?.[1]?.trim() ?? row.id,
+        citation, reviewEvidence: JSON.parse(row.reviewEvidence) as unknown, verification: 'human-review',
+        freshness: branchChanged ? 'primary-branch-changed'
+          : settings?.verified_commit && citation.commit === settings.verified_commit ? 'primary-ref-unchecked' : 'citation-commit-mismatch' };
+    });
+    const freshness = !settings?.verified_commit ? 'no-verified-refresh' : branchChanged ? 'primary-branch-changed' : 'primary-ref-unchecked';
+    return {
+      projectId, branch: settings?.branch ?? null, verifiedBranch: settings?.verified_branch ?? null,
+      verifiedCommit: settings?.verified_commit ?? null, observedCommit: null, freshness,
+      sectionCount: sections.length + reviewedSections.length,
+      openReviewCount: Number((this.#db.prepare(`SELECT count(*) AS count FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
+        WHERE j.project_id=? AND r.resolution IS NULL`).get(projectId) as {count: number}).count),
+      documents: [...new Set(sections.map(({ category }) => category))].map((id) => ({
+        id, sectionCount: sections.filter(({ category }) => category === id).length,
+      })),
+      section: sectionId ? [...sections, ...reviewedSections].find((section) => section.id === sectionId) ?? null : null,
+      reviewedSections: reviewedSections.map(({ id, title, category, citation, freshness: sectionFreshness }) => ({ id, title, category, citation, freshness: sectionFreshness })),
+      sections: sections.map(({ id, markdown, category, citation }) => ({ id,
+        title: /^#{1,6}\s+(.+)$/mu.exec(markdown)?.[1]?.trim() ?? id,
+        category, citation, freshness: branchChanged ? 'primary-branch-changed'
+          : settings?.verified_commit && citation.commit === settings.verified_commit ? 'primary-ref-unchecked' : 'citation-commit-mismatch' })),
+      jobs: this.#db.prepare('SELECT id,status,commit_id,error FROM refresh_jobs WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20').all(projectId),
+      reviews: this.#db.prepare(`SELECT r.* FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
+        WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 20`).all(projectId),
+    };
+  }
+
+  summaryStored(raw: unknown) {
+    const { projectId } = knowledgeInspect.parse(raw);
+    if (!this.#db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new Error('Unknown project');
+    const settings = this.#settings(projectId);
+    const branchChanged = Boolean(settings?.verified_commit && settings.branch !== settings.verified_branch);
+    const latest = this.#db.prepare(`SELECT id,status,commit_id FROM refresh_jobs WHERE project_id=?
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(projectId) as {id: string; status: string; commit_id: string | null} | undefined;
+    const sectionCount = Number((this.#db.prepare('SELECT count(*) AS count FROM knowledge_sections WHERE project_id=?').get(projectId) as {count: number}).count);
+    const openReviewCount = Number((this.#db.prepare(`SELECT count(*) AS count FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
+      WHERE j.project_id=? AND r.resolution IS NULL`).get(projectId) as {count: number}).count);
+    return {
+      projectId, branch: settings?.branch ?? null, verifiedBranch: settings?.verified_branch ?? null,
+      verifiedCommit: settings?.verified_commit ?? null,
+      freshness: !settings?.verified_commit ? 'no-verified-refresh' : branchChanged ? 'primary-branch-changed' : 'primary-ref-unchecked',
+      sectionCount, openReviewCount,
+      latestRefresh: latest ? { id: latest.id, status: latest.status, commitId: latest.commit_id } : null,
+    };
+  }
+
+  searchStored(raw: unknown) {
+    return searchKnowledge(this.#db, raw, undefined);
+  }
+
   async search(raw: unknown) {
     const input = knowledgeSearch.parse(raw);
     const settings = this.#settings(input.projectId);

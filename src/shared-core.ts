@@ -50,6 +50,12 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('knowledge-inspect'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('knowledge-search'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('knowledge-review'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-projects'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-project'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-tasks'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-task'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-knowledge'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-search'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -481,6 +487,12 @@ async function runCore(root: string): Promise<void> {
             case 'knowledge-inspect': return store.knowledge.inspect(request.input);
             case 'knowledge-search': return store.knowledge.search(request.input);
             case 'knowledge-review': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'browser-projects': return store.listProjects(request.input);
+            case 'browser-project': return store.getProject(request.input);
+            case 'browser-tasks': return store.listTasks(request.input);
+            case 'browser-task': return store.loadTask(request.input);
+            case 'browser-knowledge': return store.knowledge.inspectStored(request.input);
+            case 'browser-search': return store.knowledge.searchStored(request.input);
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),

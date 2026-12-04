@@ -262,6 +262,25 @@ test('branch reconfiguration during analysis prevents publication by a stale att
   assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, first);
 });
 
+test('stored browser freshness surfaces a configured branch change without checking Git', async (t) => {
+  const { data, repo, commit } = fixture(t);
+  commit('billingInvoice');
+  const store = new MemoriesStore(data);
+  t.after(() => store.close());
+  const scope = { projectId: 'stored-freshness' };
+  store.registerProject({ id: scope.projectId, name: 'Stored freshness fixture', gitRoot: repo });
+  store.knowledge.configure({ ...scope, branch: 'main' });
+  await store.knowledge.enqueue(scope, () => false);
+  await store.knowledge.runNext();
+  const current = store.knowledge.inspectStored(scope);
+  assert.equal(current.freshness, 'primary-ref-unchecked');
+  assert.ok(current.sections.length > 0);
+  store.knowledge.configure({ ...scope, branch: 'other' });
+  const changed = store.knowledge.inspectStored(scope);
+  assert.equal(changed.freshness, 'primary-branch-changed');
+  assert.ok(changed.sections.every((section) => section.freshness === 'primary-branch-changed'));
+});
+
 test('explicit pinned path scope reaches bounded provider work after repository inventory limits', async (t) => {
   const { data, repo, git, commit } = fixture(t);
   for (let index = 0; index < 245; index += 1) {

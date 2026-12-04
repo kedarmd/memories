@@ -25,6 +25,7 @@ Commands:
   task-briefing      Load a compact source-attributed task briefing
   executor-configure Explicitly authorize the global Codex provider/model and data categories
   executor-disable   Disable future extraction inference
+  ui                 Start the private local browser explorer
   extraction-enqueue Queue extraction for one saved checkpoint
   extraction-inspect Inspect one scoped extraction job and proposal
   extraction-retry   Explicitly retry one failed/review-required extraction job
@@ -50,11 +51,12 @@ Examples:
   memories task-load --input scope.json --data-dir /tmp/memories-test
 `;
 
-type ParsedArgs = { command: string; inputFile?: string; dataDir?: string };
+type ParsedArgs = { command: string; inputFile?: string; dataDir?: string; port?: number };
 function parseArgs(args: string[]): ParsedArgs {
   const command = args[0] ?? 'help';
   let inputFile: string | undefined;
   let dataDir: string | undefined;
+  let port: number | undefined;
   for (let i = 1; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') return { command: 'help' };
@@ -66,9 +68,13 @@ function parseArgs(args: string[]): ParsedArgs {
       const value = args[++i];
       if (!value) throw new Error('--data-dir requires a directory path');
       dataDir = value;
+    } else if (arg === '--port') {
+      const value = Number(args[++i]);
+      if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error('--port must be an integer from 1 to 65535');
+      port = value;
     } else throw new Error(`Unknown argument: ${arg}`);
   }
-  return { command, ...(inputFile === undefined ? {} : { inputFile }), ...(dataDir === undefined ? {} : { dataDir }) };
+  return { command, ...(inputFile === undefined ? {} : { inputFile }), ...(dataDir === undefined ? {} : { dataDir }), ...(port === undefined ? {} : { port }) };
 }
 
 async function run(): Promise<void> {
@@ -77,6 +83,23 @@ async function run(): Promise<void> {
     const args = parseArgs(process.argv.slice(2));
     if (args.command === 'help' || args.command === '--help') {
       stdout.write(help);
+      return;
+    }
+    if (args.command === 'ui') {
+      const { createBrowserServer, listenBrowser } = await import('./web-server.ts');
+      const client = new SharedCoreClient(args.dataDir ?? defaultDataRoot());
+      await client.connect();
+      let browser: ReturnType<typeof createBrowserServer>;
+      let url: string;
+      try {
+        browser = createBrowserServer(client);
+        url = await listenBrowser(browser, args.port);
+      } catch (error) { client.close(); throw error; }
+      stdout.write(`Memories browser is available at ${url}\nKeep this terminal open. Press Ctrl+C to stop.\n`);
+      let stopping = false;
+      const stop = () => { if (stopping) return; stopping = true; void browser.close().finally(() => client.close()); };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
       return;
     }
     if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {

@@ -25,6 +25,17 @@ npm test
 npm run build
 ```
 
+## Local browser explorer
+
+Build the local web assets, then start the browser explorer:
+
+```sh
+npm run build
+npm run memories -- ui
+```
+
+The CLI prints a one-time local URL. Keep that terminal open while browsing; press Ctrl+C to stop. The explorer binds to `127.0.0.1`, uses a temporary session token, and only exposes bounded read/search routes to the browser. It reads saved project knowledge, task history, and refresh status without checking Git, starting refresh work, calling a model, changing consent, or resolving review items. Search uses local FTS5 and returns citations and freshness labels with each result.
+
 ## Constraints
 
 - Core storage and retrieval must not depend on a specific coding harness.
