@@ -38,7 +38,8 @@ export type GitSnapshot = {
 export const requestRefresh = projectScope.extend({
   mode: z.enum(['local', 'provider']).optional(),
   paths: z.array(z.string().trim().min(1).max(300)).min(1).max(240).optional(),
-}).refine(({ paths }) => !paths || new Set(paths).size === paths.length, 'Refresh paths must be unique');
+}).refine(({ paths }) => !paths || new Set(paths).size === paths.length, 'Refresh paths must be unique')
+  .refine(({ paths, mode }) => !paths || mode === 'provider', 'Explicit source paths require provider mode');
 
 export const configureRefreshProvider = projectScope.extend({
   provider: z.literal('codex-cli'),

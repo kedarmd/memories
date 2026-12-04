@@ -168,7 +168,7 @@ test('additive migration indexes pre-existing saved checkpoints', async (t) => {
   const journal = JSON.parse(readFileSync(new URL('meta/_journal.json', source), 'utf8')) as {
     entries: Array<{ tag: string; idx: number }>;
   };
-  journal.entries = journal.entries.filter(({ idx }) => idx < 10);
+  journal.entries = journal.entries.filter(({ idx }) => idx < 14);
   writeFileSync(join(previousMigrations, 'meta', '_journal.json'), JSON.stringify(journal));
   for (const { tag } of journal.entries) copyFileSync(new URL(`${tag}.sql`, source), join(previousMigrations, `${tag}.sql`));
 
@@ -179,6 +179,9 @@ test('additive migration indexes pre-existing saved checkpoints', async (t) => {
     INSERT INTO tasks(id,project_id,objective,created_at) VALUES('old-task','upgrade','Retain checkpoint','2026-01-01');
     INSERT INTO checkpoints(id,project_id,task_id,dedupe_key,summary,details,session_agent,workspace,created_at)
       VALUES('old-checkpoint','upgrade','old-task','key','Reconciliation ledger','Old checkpoint details','codex','/fixture','2026-01-01');
+    INSERT INTO knowledge_projects(project_id,branch) VALUES('upgrade','main');
+    INSERT INTO refresh_provider_settings(project_id,model,categories,version)
+      VALUES('upgrade','fixture-model','{"categories":["pinned-repository-source"],"identity":"fixture"}','legacy-selection-version');
   `);
   old.close();
 
@@ -187,6 +190,10 @@ test('additive migration indexes pre-existing saved checkpoints', async (t) => {
   const result = await upgraded.knowledge.search({ projectId: 'upgrade', taskId: 'old-task', query: 'ledger' });
   assert.equal(result.matches[0]?.id, 'old-checkpoint');
   assert.equal(upgraded.loadTask({ projectId: 'upgrade', taskId: 'old-task' })?.checkpoints[0]?.id, 'old-checkpoint');
+  const grant = new Database(join(data, 'memories.sqlite'));
+  assert.deepEqual(grant.prepare('SELECT selection_version FROM refresh_provider_settings WHERE project_id=?').get('upgrade'),
+    { selection_version: 'legacy-selection-version' });
+  grant.close();
 });
 
 test('changed source cited by a historical decision proposal requires review', async (t) => {

@@ -229,7 +229,7 @@ async function sourceContents(root: string, entries: Entry[]): Promise<Map<strin
 export async function analyzeGit(root: string, commit: string, previous: GitSnapshot | null, sourceScope?: string[]): Promise<GitSnapshot> {
   const real = await registeredRoot(root);
   await requireCommit(real, commit);
-  if (previous?.coverage === 'complete' && previous.commit === commit) {
+  if (!sourceScope && previous?.coverage === 'complete' && previous.commit === commit) {
     await requireBlobs(real, previous.sections.map(({ citation }) => citation.blob));
     return { ...previous, base: commit, mode: 'unchanged' };
   }

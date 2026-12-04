@@ -99,6 +99,13 @@
       "when": 1796418593342,
       "tag": "0013_equal_power_man",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796420055431,
+      "tag": "0014_same_toxin",
+      "breakpoints": true
     }
   ]
 }

@@ -32,7 +32,7 @@ type Job = {
   source_scope: string | null;
 };
 
-type ProviderSettings = { model: string; categories: string; version: string };
+type ProviderSettings = { model: string; categories: string; version: string; selection_version: string | null };
 type RepositoryGrant = { categories: string[]; identity: string };
 
 function repositoryIdentity(root: string): string {
@@ -79,7 +79,7 @@ export class KnowledgeStore {
   }
 
   #provider(projectId: string): ProviderSettings | undefined {
-    return this.#db.prepare('SELECT model,categories,version FROM refresh_provider_settings WHERE project_id=?')
+    return this.#db.prepare('SELECT model,categories,version,selection_version FROM refresh_provider_settings WHERE project_id=?')
       .get(projectId) as ProviderSettings | undefined;
   }
 
@@ -95,12 +95,13 @@ export class KnowledgeStore {
       const existing = this.#provider(projectId);
       const grant: RepositoryGrant = { categories: consentCategories, identity };
       const categories = JSON.stringify(grant);
-      const changed = existing?.model !== model || existing.categories !== categories || existing.version !== executor.selectionVersion;
-      const version = changed ? executor.selectionVersion : existing.version;
+      const changed = existing?.model !== model || existing.categories !== categories || existing.selection_version !== executor.selectionVersion;
+      const version = changed ? randomUUID() : existing.version;
       if (changed) {
-        this.#db.prepare(`INSERT INTO refresh_provider_settings(project_id,model,categories,version) VALUES(?,?,?,?)
-          ON CONFLICT(project_id) DO UPDATE SET model=excluded.model,categories=excluded.categories,version=excluded.version`)
-          .run(projectId, model, categories, version);
+        this.#db.prepare(`INSERT INTO refresh_provider_settings(project_id,model,categories,version,selection_version) VALUES(?,?,?,?,?)
+          ON CONFLICT(project_id) DO UPDATE SET model=excluded.model,categories=excluded.categories,version=excluded.version,
+            selection_version=excluded.selection_version`)
+          .run(projectId, model, categories, version, executor.selectionVersion);
         this.#revokeProviderJobs(projectId, 'Project source consent or global executor changed');
       }
       return { projectId, provider: 'codex-cli', model, consentCategories, consentVersion: version, changed };
@@ -117,9 +118,9 @@ export class KnowledgeStore {
   }
 
   executorChanged(configuration: { model: string; selectionVersion: string } | null, excludedProject?: string) {
-    const grants = this.#db.prepare('SELECT project_id,model,version FROM refresh_provider_settings').all() as Array<{project_id: string; model: string; version: string}>;
+    const grants = this.#db.prepare('SELECT project_id,model,selection_version FROM refresh_provider_settings').all() as Array<{project_id: string; model: string; selection_version: string | null}>;
     for (const grant of grants) {
-      if (grant.project_id !== excludedProject && configuration && grant.model === configuration.model && grant.version === configuration.selectionVersion) continue;
+      if (grant.project_id !== excludedProject && configuration && grant.model === configuration.model && grant.selection_version === configuration.selectionVersion) continue;
       this.#db.prepare('DELETE FROM refresh_provider_settings WHERE project_id=?').run(grant.project_id);
       this.#revokeProviderJobs(grant.project_id, configuration ? 'Global executor model changed' : 'Global executor was disabled');
     }
@@ -342,10 +343,11 @@ export class KnowledgeStore {
     const settings = this.#settings(projectId);
     const consent = this.#provider(projectId);
     const selection = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as {provider: string; model: string} | undefined;
+    const selectionVersion = selection ? createHash('sha256').update(JSON.stringify([selection.provider, selection.model])).digest('hex') : null;
     const attempt = this.#db.prepare(`SELECT * FROM refresh_attempts WHERE job_id=? AND runner_id=?
       AND status='running' AND runner_active=1`).get(jobId, attemptId) as Runner | undefined;
     if (!job?.commit_id || !job.snapshot || !settings || !consent || consent.version !== job.provider_consent || !attempt ||
-        selection?.provider !== 'codex-cli' || selection.model !== consent.model) {
+        selection?.provider !== 'codex-cli' || selection.model !== consent.model || consent.selection_version !== selectionVersion) {
       throw new Error('Refresh attempt or repository-source consent is no longer active');
     }
     this.#assertCurrent(job, 'running');
@@ -355,10 +357,12 @@ export class KnowledgeStore {
   }
 
   providerWork(projectId: string, jobId: string, attemptId: string): RefreshProviderWork {
-    const { consent, settings, commit, snapshot, grant } = this.#providerState(projectId, jobId, attemptId);
+    const { job, consent, settings, commit, snapshot, grant } = this.#providerState(projectId, jobId, attemptId);
     const previous = new Map(this.#sections(projectId).map(({ citation }) => [citation.path, citation.blob]));
+    const requestedPaths = job.source_scope ? new Set(JSON.parse(job.source_scope) as string[]) : null;
     const selected = snapshot.sections.filter(({ citation }) =>
-      snapshot.mode !== 'incremental' || previous.get(citation.path) !== citation.blob);
+      (!requestedPaths || requestedPaths.has(citation.path)) &&
+      (snapshot.mode !== 'incremental' || previous.get(citation.path) !== citation.blob));
     const selectedPaths = new Set(selected.map(({ citation }) => citation.path));
     const decisions = grant.categories.includes('historical-decision-proposals')
       ? this.#providerDecisions(projectId, selectedPaths) : [];
@@ -560,6 +564,9 @@ export class KnowledgeStore {
         if (job.provider_proposal && reviewer) {
           this.#publishReviewedSections(job, JSON.parse(job.provider_proposal) as RefreshProposal, reviewer, rationale);
         }
+        if (job.source_scope && job.provider_proposal) {
+          this.#db.prepare("UPDATE refresh_jobs SET status='completed',error=NULL WHERE id=?").run(job.id);
+        }
       } else {
         const snapshot = JSON.parse(job.snapshot ?? 'null') as GitSnapshot;
         this.#db.prepare('UPDATE refresh_jobs SET status=\'dismissed\',snapshot=? WHERE id=?').run(JSON.stringify({ ...snapshot, sections: [] }), job.id);
@@ -581,8 +588,8 @@ export class KnowledgeStore {
     const reviewedSections = reviewed.map((row) => {
       const citation = JSON.parse(row.citation) as KnowledgeSection['citation'];
       return { ...row, citation, reviewEvidence: JSON.parse(row.reviewEvidence) as unknown, verification: 'human-review',
-        freshness: citation.commit === head && head === current?.verified_commit && current.verified_branch === current.branch
-          ? 'current-at-ref-check' : 'stale-or-unknown' };
+        freshness: current?.revision !== settings.revision || head === null ? 'primary-ref-unchecked'
+          : citation.commit === head ? 'at-observed-primary' : 'primary-ref-moved' };
     });
     return {
       projectId, branch: current?.branch, verifiedCommit: current?.verified_commit,

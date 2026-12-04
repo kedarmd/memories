@@ -59,11 +59,13 @@ if (!source || !source.text.includes('fixturePinnedBilling') || !source.text.inc
 if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
 const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
+if (mode === 'scoped' && input.sources.some(({path})=>path!=='billing.ts')) process.exit(14);
 if (mode === 'forged' && input.decisions.length) process.exit(12);
 const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringify(decisionProposalId)});
 if (mode === 'semantic' && (!decision || !decision.text.includes(${JSON.stringify(decisionText)}))) process.exit(13);
 const signalPath=${JSON.stringify(received)};
-writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode, ...(mode==='crash' ? {pid:process.pid} : {})}));
+writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode,
+  ...(mode==='scoped' ? {paths:input.sources.map(({path})=>path)} : {}), ...(mode==='crash' ? {pid:process.pid} : {})}));
 renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
@@ -93,8 +95,9 @@ writeFileSync(output,JSON.stringify(proposal));
   git('config', 'user.name', 'Fixture');
   git('config', 'user.email', 'fixture@example.invalid');
   writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = true;\nconst api_key = "${secret}";\n`);
+  writeFileSync(join(repo, 'architecture.ts'), 'export const fixtureArchitecture = "keep outside explicit scope";\n');
   writeFileSync(join(repo, '.env'), `api_key=${secret}\n`);
-  git('add', '.env', 'billing.ts');
+  git('add', '.env', 'billing.ts', 'architecture.ts');
   git('commit', '-m', 'Initial billing evidence');
   const otherRepo = join(temp, 'other-repo');
   execFileSync('git', ['worktree', 'add', '-b', 'other-project', otherRepo, 'main'], { cwd: repo, stdio: 'ignore' });
@@ -116,6 +119,7 @@ writeFileSync(output,JSON.stringify(proposal));
     sessionAgent: 'codex', workspace: repo, coverage: { status: 'partial', notes: '' }, sources: [],
   }) as { id: string };
   const providerInput = { ...scope, mode: 'provider' };
+  await assert.rejects(client.call('refresh-enqueue', { ...scope, paths: ['billing.ts'] }), /provider mode/i);
   await client.call('executor-configure', {
     provider: 'codex-cli', model: 'fixture-repository-model', consentCategories: [], enabled: true,
   });
@@ -138,6 +142,31 @@ writeFileSync(output,JSON.stringify(proposal));
   }), /consent|authorize|config|disabled/i);
   assert.equal(existsSync(received), false, 'project provider consent never starts checkpoint inference');
 
+  const local = await client.call('refresh-enqueue', scope) as RefreshRequest;
+  const locallyVerified = await waitFor(async () => {
+    const result = await client.call('refresh-inspect', { ...scope, jobId: local.jobId }) as RefreshResult;
+    return ['queued', 'running'].includes(result.status) ? undefined : result;
+  }, 'the deterministic local refresh to complete');
+  assert.equal(locallyVerified.status, 'completed');
+  const verifiedBeforeScoped = (await client.call('knowledge-inspect', scope) as { verifiedCommit: string | null }).verifiedCommit;
+  assert.equal(verifiedBeforeScoped, first);
+  writeFileSync(behavior, 'scoped');
+  const scoped = await client.call('refresh-enqueue', { ...scope, mode: 'provider', paths: ['billing.ts'] }) as RefreshRequest;
+  const scopedReview = await waitFor(async () => {
+    const result = await client.call('refresh-inspect', { ...scope, jobId: scoped.jobId }) as RefreshResult;
+    return ['queued', 'running'].includes(result.status) ? undefined : result;
+  }, 'the scoped provider proposal to complete');
+  assert.equal(scopedReview.status, 'review-required', JSON.stringify(scopedReview));
+  assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), { commit: first, blob, mode: 'scoped', paths: ['billing.ts'] });
+  await client.call('knowledge-review', {
+    ...scope, reviewId: scoped.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+    rationale: 'Reviewed the explicitly selected billing source only.',
+  });
+  assert.equal((await client.call('refresh-inspect', { ...scope, jobId: scoped.jobId }) as RefreshResult).status, 'completed');
+  assert.equal((await client.call('knowledge-inspect', scope) as { verifiedCommit: string | null }).verifiedCommit, verifiedBeforeScoped,
+    'accepting a scoped proposal does not advance the whole-repository verified marker');
+  assert.match(JSON.stringify(await client.call('knowledge-search', { ...scope, query: 'invoice lifecycle' })), /human-review/);
+
   const enqueue = () => client.call('refresh-enqueue', providerInput) as Promise<RefreshRequest>;
   async function inspect(job: RefreshRequest) {
     return await client.call('refresh-inspect', { ...scope, jobId: job.jobId }) as RefreshResult;
@@ -147,6 +176,7 @@ writeFileSync(output,JSON.stringify(proposal));
     return ['queued', 'running'].includes(result.status) ? undefined : result;
   }, 'the provider job to reach a terminal state');
 
+  writeFileSync(behavior, 'valid');
   const candidate = await enqueue();
   const proposal = await terminal(candidate);
   assert.equal(proposal.status, 'review-required', JSON.stringify(proposal));
@@ -157,7 +187,8 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.doesNotMatch(JSON.stringify(proposal.attempts), /fixturePinnedBilling|fixtureSyntheticToken123456/);
   assert.equal(await client.call('refresh-inspect', { ...other, jobId: candidate.jobId }), null);
   const query = { ...scope, query: 'invoice lifecycle' };
-  assert.doesNotMatch(JSON.stringify(await client.call('knowledge-search', query)), /Invoice lifecycle uses the billing gateway/);
+  assert.match(JSON.stringify(await client.call('knowledge-search', query)), /Invoice lifecycle uses the billing gateway/,
+    'the separately accepted scoped proposal remains searchable while the whole-repository marker is unchanged');
   await client.call('knowledge-review', {
     ...scope, reviewId: candidate.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
     rationale: 'Compared the proposed technical description against the pinned source fixture.',
@@ -203,6 +234,8 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.equal(await verifiedCommit(), first, 'forged output preserves the accepted commit');
 
   await configure(true);
+  await assert.rejects(client.call('refresh-retry', { ...scope, jobId: forged.jobId }), /consent changed/i,
+    'an earlier failed proposal cannot retry under a changed project data-category grant');
   writeFileSync(behavior, 'semantic');
   const reconciled = await terminal(await enqueue());
   assert.equal(reconciled.status, 'review-required', JSON.stringify(reconciled));

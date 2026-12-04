@@ -199,4 +199,5 @@ export const refreshProviderSettings = sqliteTable('refresh_provider_settings', 
   model: text('model').notNull(),
   categories: text('categories').notNull(),
   version: text('version').notNull(),
+  selectionVersion: text('selection_version'),
 });
