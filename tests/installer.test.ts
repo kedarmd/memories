@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync,
-  statSync, symlinkSync, writeFileSync,
+  statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -150,6 +150,125 @@ test('preflight refuses conflicting entries and symlinks before writing any inte
   assert.equal(symlink.status, 1);
   assert.match(symlink.stderr, /Expected a regular file/);
   assert.equal(readFileSync(ocConfig, 'utf8'), conflict);
+});
+
+test('symlinked agent roots preserve dotfiles, canonical ownership and lifecycle operations', t => {
+  const { home, codex, opencode, data, run, write } = fixture(t);
+  const dotfiles = join(home, 'dotfiles');
+  const ocTarget = join(dotfiles, 'opencode');
+  const codexTarget = join(dotfiles, 'codex');
+  const config = join(ocTarget, 'opencode.jsonc');
+  const original = '{\n  // Keep custom config\n  "model": "custom-model",\n  "mcp": {"other": {"enabled": false}}\n}\n';
+  write(config, original, 0o640);
+  write(join(codexTarget, 'config.toml'), 'model = "custom-model"\n');
+  write(join(data, 'existing.sqlite'), 'preserved');
+  mkdirSync(dirname(opencode), { recursive: true });
+  const ocLink = relative(dirname(opencode), ocTarget);
+  symlinkSync(ocLink, opencode, 'dir');
+  symlinkSync(codexTarget, codex, 'dir');
+
+  const args = ['install', 'all', '--capture', '--data-dir', data];
+  const preview = run(...args);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.ok(preview.stdout.includes(config));
+  assert.equal(readFileSync(config, 'utf8'), original);
+  assert.equal(existsSync(join(home, '.local/bin/memories')), false);
+  const applied = run(...args, '--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(readlinkSync(opencode), ocLink);
+  assert.equal(readlinkSync(codex), codexTarget);
+  assert.equal(statSync(config).mode & 0o777, 0o640);
+  const installed = parse(readFileSync(config, 'utf8'));
+  assert.equal(installed.model, 'custom-model');
+  assert.deepEqual(installed.mcp.other, { enabled: false });
+  assert.ok(installed.mcp.memories);
+  assert.match(readFileSync(config, 'utf8'), /Keep custom config/);
+  assert.ok(existsSync(join(ocTarget, 'plugins/memories-capture.ts')));
+  const state = JSON.parse(readFileSync(join(home, '.local/bin/memories-install.json'), 'utf8'));
+  assert.ok(state.owned.includes(config));
+  assert.equal(state.configRoots.opencode, ocTarget);
+  const repeat = run(...args, '--apply');
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.match(repeat.stdout, /Already in the requested state/);
+  const disabled = run('disable', 'opencode', '--apply');
+  assert.equal(disabled.status, 0, disabled.stderr);
+  assert.equal(parse(readFileSync(config, 'utf8')).mcp.memories, undefined);
+  assert.equal(existsSync(join(ocTarget, 'plugins/memories-capture.ts')), false);
+  assert.equal(readlinkSync(opencode), ocLink);
+  const reinstall = run(...args, '--apply');
+  assert.equal(reinstall.status, 0, reinstall.stderr);
+  const uninstall = run('uninstall', '--apply');
+  assert.equal(uninstall.status, 0, uninstall.stderr);
+  assert.deepEqual(parse(readFileSync(config, 'utf8')), parse(original));
+  assert.match(readFileSync(config, 'utf8'), /Keep custom config/);
+  assert.equal(readFileSync(join(codexTarget, 'config.toml'), 'utf8'), 'model = "custom-model"\n');
+  assert.equal(readlinkSync(opencode), ocLink);
+  assert.equal(readlinkSync(codex), codexTarget);
+  assert.equal(readFileSync(join(data, 'existing.sqlite'), 'utf8'), 'preserved');
+});
+
+test('dangling, file and writable symlink targets are rejected before writes', t => {
+  const { home, codex, opencode, run, write } = fixture(t);
+  mkdirSync(dirname(opencode), { recursive: true });
+  const destination = join(home, 'invalid-target');
+  const check = (pattern: RegExp) => {
+    const result = run('install', 'all', '--apply');
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, pattern);
+    assert.equal(existsSync(join(codex, 'config.toml')), false);
+    assert.equal(existsSync(join(home, '.local/bin/memories')), false);
+  };
+  symlinkSync(destination, opencode, 'dir');
+  check(/Unable to resolve configuration directory/);
+  write(destination, 'not a directory');
+  check(/Unsafe configuration directory/);
+  unlinkSync(destination);
+  mkdirSync(destination);
+  chmodSync(destination, 0o777);
+  check(/not writable by group or others/);
+  assert.equal(readlinkSync(opencode), destination);
+});
+
+test('retargeted configuration directory and nested symlink are rejected without adopting another installation', t => {
+  const { home, opencode, run, write } = fixture(t);
+  const first = join(home, 'dotfiles', 'first');
+  const second = join(home, 'dotfiles', 'second');
+  const initial = '{"model":"first"}\n';
+  const other = '{"model":"second"}\n';
+  write(join(first, 'opencode.json'), initial);
+  write(join(second, 'opencode.json'), other);
+  mkdirSync(dirname(opencode), { recursive: true });
+  symlinkSync(first, opencode, 'dir');
+  const nested = join(first, 'skills');
+  const outside = join(home, 'outside-skills');
+  mkdirSync(outside);
+  symlinkSync(outside, nested, 'dir');
+  const rejected = run('install', 'opencode', '--apply');
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /Unsafe parent directory/);
+  assert.equal(readFileSync(join(first, 'opencode.json'), 'utf8'), initial);
+  assert.equal(existsSync(join(outside, 'memories-start')), false);
+  unlinkSync(nested);
+  const applied = run('install', 'opencode', '--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  const installed = readFileSync(join(first, 'opencode.json'), 'utf8');
+  const statePath = join(home, '.local/bin/memories-install.json');
+  const state = readFileSync(statePath, 'utf8');
+  unlinkSync(opencode);
+  symlinkSync(second, opencode, 'dir');
+  for (const operation of ['install', 'disable', 'uninstall']) {
+    const result = run(operation, '--apply');
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Configuration directory changed for opencode/);
+    assert.equal(readFileSync(join(first, 'opencode.json'), 'utf8'), installed);
+    assert.equal(readFileSync(join(second, 'opencode.json'), 'utf8'), other);
+    assert.equal(readFileSync(statePath, 'utf8'), state);
+  }
+  unlinkSync(opencode);
+  symlinkSync(first, opencode, 'dir');
+  const uninstall = run('uninstall', '--apply');
+  assert.equal(uninstall.status, 0, uninstall.stderr);
+  assert.deepEqual(parse(readFileSync(join(first, 'opencode.json'), 'utf8')), parse(initial));
 });
 
 test('a modified managed asset prevents disable without erasing user changes', t => {
