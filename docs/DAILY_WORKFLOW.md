@@ -18,6 +18,20 @@ memories install all --apply
 
 If you pass `--data-dir DIR` during installation, the installed launcher remembers that root for CLI and capture commands when `MEMORIES_DATA_DIR` is unset. An explicit `MEMORIES_DATA_DIR` still overrides the installed default. Disable and uninstall read the recorded root from `~/.local/bin/memories-install.json`, so use the same home and configuration environment used during installation.
 
+### Upgrade from a checkout installation
+
+Before replacing an earlier checkout install with the npm package, run the old installer's uninstall command while that checkout and its original home/configuration environment are still available. This removes only entries the old installer recorded as its own and preserves the database. Then install the package and register the same custom data root again:
+
+```sh
+# Run from the previous checkout (or through its still-installed launcher).
+./bin/memories uninstall --apply
+
+npm install --global ./memories-0.3.0.tgz
+memories install all --capture --data-dir "$HOME/.local/share/memories" --apply
+```
+
+The package deliberately does not adopt or rewrite absolute paths left by a checkout install. Running the new installer's `install` before the old installer's `uninstall` reports those paths as conflicts. The canonical installer state stays at `~/.local/bin/memories-install.json`, so a package command installed elsewhere still selects the recorded data root. Harness MCP configuration uses the explicit data-root argument. Reinstalling is idempotent; disable/uninstall preserve the data root. If the package manager owns the global `memories` symlink, `memories uninstall --apply` leaves that command in place; remove the package separately with `npm uninstall --global memories` when desired.
+
 ```sh
 memories disable opencode
 memories disable opencode --apply

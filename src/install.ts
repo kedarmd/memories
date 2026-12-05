@@ -297,7 +297,8 @@ function installer(args: string[]): void {
   }
   if (installing) {
     const before = snapshot(bin);
-    managed(bin, { kind: 'link', value: launcher }, true);
+    const npmOwnedLauncher = before?.kind === 'link' && resolve(dirname(bin), before.value) === resolve(launcher);
+    if (!npmOwnedLauncher) managed(bin, { kind: 'link', value: launcher }, true);
     if (!before) owned.add(bin);
   } else if (operation === 'uninstall' && owned.has(bin)) {
     managed(bin, { kind: 'link', value: launcher }, false);

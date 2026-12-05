@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
 import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
 
@@ -211,6 +211,7 @@ async function runCore(root: string): Promise<void> {
   let workerUnsafe = false;
   let activeRunner: ChildProcess | undefined;
   let activeChatRunner: ChildProcess | undefined;
+  let activeChatRunnerStartTime: string | null = null;
   let activeRunnerScope: { refreshProjectId?: string; attemptId: string } | undefined;
   let activeRunnerStartTime: string | null = null;
   let serverClosed = false;
@@ -397,6 +398,14 @@ async function runCore(root: string): Promise<void> {
     if (!activeRunnerScope || activeRunnerScope.refreshProjectId !== undefined) return;
     await drainActiveExecutorForConsentChange();
   };
+  const drainActiveChatRunner = async () => {
+    if (!activeChatRunner?.pid) return;
+    const pid = activeChatRunner.pid;
+    const startTime = activeChatRunnerStartTime;
+    if (!startTime) { workerUnsafe = true; throw new Error('Active memory chat identity is unavailable; refusing consent revocation without confirmed cleanup'); }
+    try { store.terminateOrphanRunner(pid, startTime); }
+    catch (error) { workerUnsafe = true; throw error; }
+  };
   const handle = async (socket: Socket, line: string) => {
     let id = 'invalid';
     inflight++;
@@ -441,11 +450,10 @@ async function runCore(root: string): Promise<void> {
             case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
-                const prior = store.executorConfiguration();
                 const priorSelection = store.executorSelection();
                 const configured = store.configureExecutor(request.input);
-                revokeActiveExecutor = Boolean(prior && prior.consentVersion !== configured.consentVersion);
                 const selection = store.executorSelection();
+                revokeActiveExecutor = priorSelection?.selectionVersion !== selection?.selectionVersion;
                 store.knowledge.executorChanged(selection);
                 revokeRefreshAll = priorSelection?.selectionVersion !== selection?.selectionVersion;
                 return configured;
@@ -502,26 +510,54 @@ async function runCore(root: string): Promise<void> {
             case 'browser-review-resolve': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
             case 'browser-chat': {
               const input = z.object({ projectId: z.string().min(1).max(120), query: z.string().trim().min(1).max(500), taskId: z.string().min(1).max(120).optional(), allowInference: z.boolean() }).strict().parse(request.input);
+              // Bind consent to the globally approved model generation when
+              // this request enters the core, before retrieval/preflight work.
+              const approvedSelection = input.allowInference ? store.executorSelection() : null;
               const result = store.knowledge.searchStored({ projectId: input.projectId, query: input.query, ...(input.taskId ? { taskId: input.taskId } : {}) });
               if (!input.allowInference) return { ...result, answer: null, message: 'Retrieved saved-memory matches only. No model was called.' };
+              if (!result.matches.length) return { ...result, answer: null, message: 'No matching saved memories were found. No model was called.' };
               if (workerActive || store.queuedExtractionExists() || store.knowledge.queued()) {
                 throw new Error('The shared AI worker is busy. Try chat inference after queued extraction and refresh work completes.');
               }
               workerActive = true;
               if (idle) clearTimeout(idle);
-              const selection = store.executorSelection();
+              const selection = approvedSelection;
+              const attemptId = `chat_${randomUUID()}`;
               try {
                 if (!selection) throw new Error('Configure a global executor before requesting chat inference');
+                if (workerUnsafe) throw new Error('Executor cleanup is uncertain; chat inference remains fail-closed');
                 const records = result.matches.map((item) => item.kind === 'project-section'
-                  ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`) }
+                  ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`),
+                    evidenceState: `${item.verification ?? 'unverified'}; freshness ${item.freshness ?? 'unknown'}` }
                   : { id: item.id, kind: item.kind, text: `${item.summary}\n${item.detailsExcerpt}`, citations: Array.isArray(item.citations)
-                    ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [] });
-                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, projectId: input.projectId, question: input.query, records },
-                  () => closing || cancelled.has(id), (child) => { activeChatRunner = child ?? undefined; });
+                    ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [],
+                    evidenceState: `caller-reported; coverage ${String((item.coverage as { status?: unknown } | undefined)?.status ?? 'unknown')}; freshness historical` });
+                const boundedRecords = records.map((record) => ({ ...record, text: redactExtractionText(record.text), citations: record.citations.map(redactExtractionText), evidenceState: redactExtractionText(record.evidenceState) }));
+                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, selectionVersion: selection.selectionVersion, attemptId,
+                  projectId: input.projectId, question: redactExtractionText(input.query), records: boundedRecords },
+                  () => closing || cancelled.has(id), (child, chatAttemptId) => {
+                    if (!child) return;
+                    if (!child.pid) throw new Error('Could not establish memory chat process identity');
+                    const startTime = linuxProcessIdentity(child.pid);
+                    if (!startTime) throw new Error('Could not establish memory chat process identity');
+                    activeChatRunner = child; activeChatRunnerStartTime = startTime;
+                    writeFileSync(join(endpoint.root, '.memories-active-chat.json'), JSON.stringify({ pid: child.pid, startTime, attemptId: chatAttemptId }), { mode: 0o600, flag: 'wx' });
+                  });
                 return { ...result, answer, message: 'Answer generated from the retrieved saved-memory records. This question and answer are not stored.' };
               } finally {
+                let chatDrained = true;
+                if (activeChatRunner?.pid && linuxProcessGroupMembers(activeChatRunner.pid).length) {
+                  try { store.terminateOrphanRunner(activeChatRunner.pid, activeChatRunnerStartTime); }
+                  catch { workerUnsafe = true; chatDrained = false; }
+                }
+                if (chatDrained) {
+                  try { store.cleanupAttemptArtifacts(attemptId); } catch { workerUnsafe = true; chatDrained = false; }
+                  if (chatDrained) {
+                    try { unlinkSync(join(endpoint.root, '.memories-active-chat.json')); } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) { workerUnsafe = true; chatDrained = false; } }
+                  }
+                }
                 workerActive = false;
-                activeChatRunner = undefined;
+                if (chatDrained) { activeChatRunner = undefined; activeChatRunnerStartTime = null; }
                 queueExtractionWorker();
               }
             }
@@ -531,6 +567,7 @@ async function runCore(root: string): Promise<void> {
       }));
       if (revokeActiveExecutor || revokeRefreshProjectId || revokeRefreshAll) await stopActiveExecutorForConsentChange(revokeRefreshProjectId, revokeRefreshAll);
       if (revokeActiveExecutor) await stopActiveCheckpointExecutorForConsentChange();
+      if (revokeActiveExecutor) await drainActiveChatRunner();
       if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
@@ -565,6 +602,22 @@ async function runCore(root: string): Promise<void> {
 
   const interruptedPids = [...store.pendingAttemptPids(), ...store.knowledge.pendingRunners()];
   for (const runner of interruptedPids) store.terminateOrphanRunner(runner.pid, runner.startTime);
+  const chatRegistry = join(endpoint.root, '.memories-active-chat.json');
+  if (existsSync(chatRegistry)) {
+    try {
+      const metadata = lstatSync(chatRegistry);
+      if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || (metadata.mode & 0o600) !== 0o600 ||
+          (process.getuid && metadata.uid !== process.getuid())) throw new Error('Chat ownership metadata is not a private regular file');
+      const runner = z.object({ pid: z.number().int().min(2), startTime: z.string().min(1).max(100), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u) }).strict().parse(JSON.parse(readFileSync(chatRegistry, 'utf8')) as unknown);
+      store.terminateOrphanRunner(runner.pid, runner.startTime);
+      store.cleanupAttemptArtifacts(runner.attemptId);
+      unlinkSync(chatRegistry);
+    } catch (error) {
+      try { owner.exec('ROLLBACK'); } catch { /* startup ownership transaction is released on close */ }
+      owner.close(); store.close();
+      throw new Error(`Memory chat process recovery is uncertain; refusing to start another worker: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const executorLock = new Database(join(endpoint.root, '.memories-executor-lock.sqlite'));
   executorLock.pragma('busy_timeout = 100');
   let executorLockHeld = false;

@@ -18,6 +18,8 @@ memories --help
 
 `npm pack` builds the browser assets before producing the archive. The installed `memories` command includes the CLI, MCP adapter, harness skills, migrations, and browser UI. This workflow validates a local package archive; it does not publish a release to npm.
 
+When moving from a checkout installation, run that installer's `uninstall --apply` before installing the package, then reinstall harness integrations with the same `--data-dir`. The sequence preserves the existing database and avoids stale absolute launcher or capture-hook paths; see the [upgrade steps](docs/DAILY_WORKFLOW.md#upgrade-from-a-checkout-installation).
+
 ## What lives here
 
 - [`docs/PRD.md`](docs/PRD.md): approved direction and V1 workflows

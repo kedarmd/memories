@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
-entry_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-if [ -z "${MEMORIES_DATA_DIR-}" ] && [ -f "$entry_dir/memories-install.json" ]; then
-  MEMORIES_DATA_DIR=$(node -e 'const s=require(process.argv[1]); process.stdout.write(s.dataDir)' "$entry_dir/memories-install.json")
+install_state=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.local/bin/memories-install.json
+if [ -z "${MEMORIES_DATA_DIR-}" ] && [ -f "$install_state" ]; then
+  MEMORIES_DATA_DIR=$(node -e 'const s=require(process.argv[1]); process.stdout.write(s.dataDir)' "$install_state")
   export MEMORIES_DATA_DIR
 fi
 script_path=$(readlink -f -- "$0")
