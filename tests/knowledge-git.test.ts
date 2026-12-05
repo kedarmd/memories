@@ -100,7 +100,7 @@ test('unknown refs, non-root paths and oversized or symlinked source are handled
   const snapshot = await analyzeGit(root, await pinPrimary(root, 'main'), null);
   assert.equal(snapshot.coverage, 'partial');
   assert.equal(snapshot.sections.some(({ citation }) => citation.path === 'src/linked.ts'), false);
-  assert.match(snapshot.notes.join(' '), /exceeded byte limits/u);
+  assert.match(snapshot.notes.join(' '), /source observations were omitted/u);
 });
 
 test('missing local objects fail with no fallback to working files', async (t) => {

@@ -1,10 +1,11 @@
 import { z } from 'zod';
+import type { AnalysisGroup } from './knowledge-topology.ts';
 
 const id = z.string().trim().min(1).max(200);
 export const projectScope = z.object({ projectId: id }).strict();
 export const configurePrimary = projectScope.extend({ branch: z.string().min(1).max(240) });
 export const refreshScope = projectScope.extend({ jobId: id });
-export const inspectRefresh = refreshScope.extend({ offset: z.number().int().min(0).max(240).optional() });
+export const inspectRefresh = refreshScope.extend({ offset: z.number().int().min(0).max(5_000).optional() });
 export const knowledgeInspect = projectScope.extend({ sectionId: id.optional() });
 export const knowledgeSearch = projectScope.extend({
   query: z.string().trim().min(1).max(500),
@@ -25,6 +26,12 @@ export type KnowledgeSection = {
   markdown: string;
   citation: GitCitation;
   verification: 'git-tree';
+};
+export type KnowledgeInventoryEntry = {
+  path: string;
+  category: KnowledgeSection['category'];
+  markdown: string;
+  citation: GitCitation;
 };
 export type GitSnapshot = {
   commit: string;
@@ -60,6 +67,8 @@ export const refreshCitation = z.object({
 export const refreshProposal = z.object({
   status: z.literal('proposed-unverified'),
   sections: z.array(z.object({
+    documentKey: z.string().trim().min(1).max(120).regex(/^[a-z0-9][a-z0-9._-]*$/u),
+    parentKey: z.string().trim().min(1).max(120).regex(/^[a-z0-9][a-z0-9._-]*$/u).nullable(),
     title: z.string().trim().min(1).max(120),
     category: z.enum(['architecture', 'modules', 'conventions', 'integrations', 'business']),
     markdown: z.string().trim().min(1).max(1600),
@@ -74,6 +83,18 @@ export const refreshProposal = z.object({
 }).strict();
 
 export type RefreshProposal = z.infer<typeof refreshProposal>;
+export type KnowledgeDocument = {
+  id: string;
+  documentKey: string;
+  parentId: string | null;
+  title: string;
+  category: KnowledgeSection['category'];
+  markdown: string;
+  citation: GitCitation;
+  citations?: Array<GitCitation & { startLine: number; endLine: number }>;
+  sourcePaths: string[];
+  verification: 'human-review' | 'unknown';
+};
 export type RefreshSource = { path: string; blob: string; startLine: number; endLine: number; text: string };
 export type RefreshEvidence = {
   commit: string;
@@ -89,5 +110,9 @@ export type RefreshProviderWork = {
   model: string;
   consentVersion: string;
   paths: GitCitation[];
+  analysisGroups?: AnalysisGroup[];
+  inventoryFileCount?: number;
+  analysisGroupCount?: number;
   decisions: Array<{ proposalId: string; paths: string[]; text?: string }>;
+  existingDocuments?: Array<Pick<KnowledgeDocument, 'documentKey' | 'parentId' | 'title' | 'category' | 'markdown' | 'sourcePaths'> & { revisionHash: string }>;
 };

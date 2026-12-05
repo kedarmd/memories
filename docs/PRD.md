@@ -60,13 +60,15 @@ Loading an existing task may include checkpoints from other sessions and other c
 
 ### 3.6 Refresh project knowledge
 
-`/memories-refresh` and an explicit UI refresh action request repository-wide knowledge reconciliation. The initial refresh examines the repository; later refreshes use Git commit evidence to narrow analysis where safe. The scan must be read-only with respect to the repository.
+`/memories-refresh` and an explicit UI refresh action request repository-wide knowledge reconciliation. Keep deterministic source inventory separate from semantic project documentation. The initial refresh examines pinned Git evidence; later refreshes use Git commit evidence to narrow analysis where safe. Repository inspection remains read-only.
 
 - Track the configured primary branch and last successfully verified Git checkpoint; branch names, merge methods, rebases, and worktrees require careful handling.
 - No silent scans merely because the UI is opened or a coding agent encounters stale knowledge.
 - A coding agent encountering potentially stale **historical** knowledge may recommend an explicit refresh; it should not launch one autonomously.
 - When the active coding agent itself implements changes, the normal checkpoint/extraction pipeline **does** capture those changes automatically. This is not a repository-wide refresh.
 - Clear, evidenced changes integrated into the primary branch may automatically reconcile current project knowledge. Ambiguous or contradictory interpretations create review items; a merge is evidence of integration, not automatic proof that a decision is obsolete.
+- Report path-inventory, provider-input, accepted-documentation and review/verification coverage separately. A complete path inventory does not claim that provider input or documentation covers the repository.
+- Generate coherent semantic topics from bounded, language-agnostic source groups. Keep citations and explicit omissions; do not publish a directory listing as the documentation hierarchy.
 
 ### 3.7 Browse and understand project knowledge
 
@@ -74,6 +76,7 @@ The local browser UI opens independently of coding sessions and can start/connec
 
 - Browse **read-only, current-state** technical documentation, organized into a navigable hierarchy.
 - Run traditional full-text search over documentation and applicable memories without an LLM call.
+- Source inventory observations may be retrieved separately when clearly labelled as deterministic observations rather than accepted documentation.
 - View tasks, associated sessions/checkpoints, provenance, freshness warnings, extraction/refresh status, and conflict review items.
 - Ask questions through a **temporary, memory-only** chat. Chat can use the configured headless executor to synthesize answers from stored memories and must not silently inspect source code. Unanswered questions and missing evidence must be called out.
 - Start explicit project refresh, and review ambiguous memory conflicts in the UI.

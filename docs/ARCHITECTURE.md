@@ -119,6 +119,15 @@ The UI's simple search is deterministic and no-LLM. Temporary memory-only chat r
 - Refresh analysis must be read-only with respect to the repository. Never advance the success checkpoint after a failed or incomplete refresh.
 - When an old memory appears stale, return a warning. The coding agent may suggest explicit refresh, but does not autonomously trigger it.
 
+### 8.1 Source-linked project documentation
+
+- Keep deterministic path inventory and lexical observations in a separate source-evidence store. They support change detection, citation lookup and retrieval, but never appear as accepted project documents. Search labels them as source observations.
+- Derive bounded provider batches from repository path and shared project-context metadata. Discovery does not parse language syntax or imports. Group IDs are internal; the provider chooses semantic titles and parent links, and the published hierarchy does not reproduce directory names.
+- Keep provider prompts bounded by both path count and bytes. Persist exactly which pinned sources were supplied and which were omitted. A completed local path inventory does not imply complete provider input or complete documentation.
+- Reconcile documents by stable semantic key and source citations. Update matching accepted documents in place only after explicit human review. Preserve unrelated documents; keep changed citations stale until reviewed; never auto-delete or auto-accept. If the accepted review base changes while a proposal is pending, require a fresh proposal.
+- Report inventory, provider input, documentation and verification coverage as separate facets. A repository can have complete path inventory and partial documentation coverage.
+- Keep review proposals bounded and summary-first. Human reviewers can inspect topic hierarchy, source ranges and uncertainty before accepting or dismissing the batch.
+
 ## 9. Runtime and packaging
 
 - One user-level `memories` installation provides CLI and built frontend assets and owns the shared V1 data root/database.

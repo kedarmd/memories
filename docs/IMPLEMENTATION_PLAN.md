@@ -111,7 +111,7 @@ Acceptance gate: installation/reinstallation/disable and configuration preservat
 
 ### Batch B — Knowledge Engine (M2.3 + M2.4; proposed)
 
-Combine explicit Git-aware read-only refresh and current-state documentation generation (M2.3) with reconciliation, freshness, supersession and review-required conflict persistence (M2.4). Define shared evidence and state-transition contracts before parallelizing independent work. Preserve source-linked uncertainty, separate historical task knowledge from current docs, avoid unverified promotion, and prove scope, retrieval and freshness behavior with representative evidence. This batch does not authorize UI work or automatic Git watchers.
+Combine explicit Git-aware read-only refresh and current-state documentation generation (M2.3) with reconciliation, freshness, supersession and review-required conflict persistence (M2.4). Define shared evidence and state-transition contracts before parallelizing independent work. Preserve source-linked uncertainty, separate historical task knowledge from current docs, avoid unverified promotion, and prove scope, retrieval and freshness behavior with representative evidence. The owner-approved issue #35 scope includes the knowledge browsing, coverage and proposal-review surfaces required to use this documentation; broader project/task explorer work remains in Batch C. Automatic Git watchers remain out of scope.
 
 ### Batch C — Local Developer Experience (M3.2; proposed)
 
