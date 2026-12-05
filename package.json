@@ -1,11 +1,16 @@
 {
   "name": "memories",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.3.0",
   "type": "module",
   "description": "Local-first, agent-agnostic memory for coding sessions",
+  "bin": { "memories": "./bin/memories" },
+  "files": ["bin/", "src/", "dist/", "adapters/", "skills/", "drizzle/", "web-dist/", "README.md", "docs/"],
+  "repository": { "type": "git", "url": "git+https://github.com/kedarmd/memories.git" },
+  "license": "UNLICENSED",
+  "os": ["linux"],
+  "cpu": ["x64"],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.6.0"
   },
   "scripts": {
     "check": "tsc --noEmit && tsc --project tsconfig.web.json --noEmit",
@@ -17,7 +22,8 @@
     "db:check": "drizzle-kit check",
     "spike:f5": "node --experimental-strip-types --test-reporter=spec --test tests/runtime-f5.test.ts",
     "build:web": "vite build",
-    "build": "npm run check && tsc --project tsconfig.build.json && npm run build:web"
+    "build": "npm run check && tsc --project tsconfig.build.json && npm run build:web",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

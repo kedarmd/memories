@@ -4,15 +4,17 @@ Memories runs a shared core on demand. Codex and OpenCode can use the same datab
 
 ## Set up
 
-From a stable checkout with Node.js 22 or newer, preview and apply the installation.
+Install the Linux x64 package with Node.js 22.6.0 or newer. From a checkout before an npm release, create and install its local archive:
 
 ```sh
 npm ci
-bin/memories install all
-bin/memories install all --apply
+npm pack
+npm install --global ./memories-0.3.0.tgz
+memories install all
+memories install all --apply
 ```
 
-Use `codex` or `opencode` in place of `all` to install for one harness. Review the paths in the preview before applying, then restart the configured harnesses. The launcher at `~/.local/bin/memories` uses this checkout. Keep the checkout available and add `~/.local/bin` to your shell's path.
+`npm pack` builds the browser assets and includes the runtime, migrations, skills, and adapters. The global install provides the `memories` command. This local archive workflow does not publish a release. Use `codex` or `opencode` in place of `all` to install for one harness. Review the paths in the preview before applying, then restart the configured harnesses.
 
 If you pass `--data-dir DIR` during installation, the installed launcher remembers that root for CLI and capture commands when `MEMORIES_DATA_DIR` is unset. An explicit `MEMORIES_DATA_DIR` still overrides the installed default. Disable and uninstall read the recorded root from `~/.local/bin/memories-install.json`, so use the same home and configuration environment used during installation.
 
@@ -23,7 +25,7 @@ memories uninstall
 memories uninstall --apply
 ```
 
-Disable removes the selected harness integration and leaves the CLI available. Uninstall removes both integrations and the launcher. Both preserve the data root and checkpoint history. The installer records which exact MCP, hook, skill, and launcher entries it created. Exact pre-existing entries remain user-owned and survive disable or uninstall. A conflicting launcher or modified managed asset stops the operation for review. If an I/O error interrupts a multi-file apply, some created entries may remain without ownership recorded. Inspect the preview and configuration before retrying or removing those entries. Existing symlinked configuration paths and multiple OpenCode global configuration files need manual setup.
+Disable removes the selected harness integration and leaves the CLI available. `memories uninstall` removes both integrations and the managed launcher; `npm uninstall --global memories` removes the package command. Both preserve the data root and checkpoint history. The installer records which exact MCP, hook, skill, and launcher entries it created. Exact pre-existing entries remain user-owned and survive disable or uninstall. A conflicting launcher or modified managed asset stops the operation for review. If an I/O error interrupts a multi-file apply, some created entries may remain without ownership recorded. Inspect the preview and configuration before retrying or removing those entries. Existing symlinked configuration paths and multiple OpenCode global configuration files need manual setup.
 
 On OpenCode v2.3.0, a cold automation server may report zero MCP servers before its config plugin starts. From the project directory, query `opencode api --server "$OC_URL" GET /api/plugin --param "directory=$PWD"` and retry `opencode mcp list --server "$OC_URL"` once `opencode.config.mcp` is active. For a local trial, use the [password-protected loopback setup](STAGE3_CONTINUITY.md#real-codex-to-opencode-walkthrough).
 

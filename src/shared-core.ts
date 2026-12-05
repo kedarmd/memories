@@ -10,7 +10,7 @@ import { Effect } from 'effect';
 import { z } from 'zod';
 import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
-import { runExecutorRunner } from './executor.ts';
+import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -22,8 +22,10 @@ const MAX_CLIENT_PENDING_BYTES = 1_000_000;
 const MAX_OUTBOUND_BYTES_PER_CLIENT = 4_000_000;
 const STARTUP_MS = 5_000;
 const REQUEST_MS = 10_000;
+const CHAT_REQUEST_MS = 190_000;
 const idleMs = 1_000;
 const IPC_PROTOCOL_VERSION = 1;
+const cliEntrypoint = () => fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url));
 const CoreIdentitySchema = z.object({ protocolVersion: z.literal(IPC_PROTOCOL_VERSION), coreId: z.string().uuid(), pid: z.number().int(), dataRoot: z.string() }).strict();
 const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const RequestSchema = z.discriminatedUnion('op', [
@@ -56,6 +58,8 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('browser-task'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('browser-knowledge'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('browser-search'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-review-resolve'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-chat'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -206,6 +210,7 @@ async function runCore(root: string): Promise<void> {
   let workerActive = false;
   let workerUnsafe = false;
   let activeRunner: ChildProcess | undefined;
+  let activeChatRunner: ChildProcess | undefined;
   let activeRunnerScope: { refreshProjectId?: string; attemptId: string } | undefined;
   let activeRunnerStartTime: string | null = null;
   let serverClosed = false;
@@ -215,7 +220,7 @@ async function runCore(root: string): Promise<void> {
     if (file) writeFileSync(file, JSON.stringify({ clients: clients.size, pending: [...pendingBySocket.values()].reduce((sum, count) => sum + count, 0), outboundPeers: outboundBySocket.size, activeRequests: activeRequests.size, inflight }), { mode: 0o600 });
   };
   const finalizeStop = () => {
-    if (!closing || !serverClosed || inflight || workerActive || activeRunner) return;
+    if (!closing || !serverClosed || inflight || workerActive || activeRunner || activeChatRunner) return;
     try { unlinkSync(endpoint.socket); } catch { /* stale endpoint recovery handles missing sockets */ }
     try { owner.exec('ROLLBACK'); } catch { /* SQLite releases this lock on process exit too. */ }
     owner.close(); store.close();
@@ -227,6 +232,7 @@ async function runCore(root: string): Promise<void> {
     if (idle) clearTimeout(idle);
     server.close(() => { serverClosed = true; finalizeStop(); });
     if (activeRunner?.pid) { try { process.kill(-activeRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
+    if (activeChatRunner?.pid) { try { process.kill(-activeChatRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
     for (const client of clients) client.destroy();
   };
   const scheduleIdle = () => {
@@ -288,7 +294,7 @@ async function runCore(root: string): Promise<void> {
           if (closing && refresh) { fail('Core is shutting down'); break; }
           let child: ChildProcess;
           try {
-            child = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('./cli.ts', import.meta.url)), 'executor-runner', endpoint.root,
+            child = spawn(process.execPath, ['--experimental-strip-types', cliEntrypoint(), 'executor-runner', endpoint.root,
               jobId, attemptId, projectId, ...runnerArgs], { detached: true, stdio: 'ignore', env: process.env });
           } catch (error) {
             fail(error instanceof Error ? error.message : 'Could not start executor runner');
@@ -493,6 +499,32 @@ async function runCore(root: string): Promise<void> {
             case 'browser-task': return store.loadTask(request.input);
             case 'browser-knowledge': return store.knowledge.inspectStored(request.input);
             case 'browser-search': return store.knowledge.searchStored(request.input);
+            case 'browser-review-resolve': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'browser-chat': {
+              const input = z.object({ projectId: z.string().min(1).max(120), query: z.string().trim().min(1).max(500), taskId: z.string().min(1).max(120).optional(), allowInference: z.boolean() }).strict().parse(request.input);
+              const result = store.knowledge.searchStored({ projectId: input.projectId, query: input.query, ...(input.taskId ? { taskId: input.taskId } : {}) });
+              if (!input.allowInference) return { ...result, answer: null, message: 'Retrieved saved-memory matches only. No model was called.' };
+              if (workerActive || store.queuedExtractionExists() || store.knowledge.queued()) {
+                throw new Error('The shared AI worker is busy. Try chat inference after queued extraction and refresh work completes.');
+              }
+              workerActive = true;
+              if (idle) clearTimeout(idle);
+              const selection = store.executorSelection();
+              try {
+                if (!selection) throw new Error('Configure a global executor before requesting chat inference');
+                const records = result.matches.map((item) => item.kind === 'project-section'
+                  ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`) }
+                  : { id: item.id, kind: item.kind, text: `${item.summary}\n${item.detailsExcerpt}`, citations: Array.isArray(item.citations)
+                    ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [] });
+                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, projectId: input.projectId, question: input.query, records },
+                  () => closing || cancelled.has(id), (child) => { activeChatRunner = child ?? undefined; });
+                return { ...result, answer, message: 'Answer generated from the retrieved saved-memory records. This question and answer are not stored.' };
+              } finally {
+                workerActive = false;
+                activeChatRunner = undefined;
+                queueExtractionWorker();
+              }
+            }
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
@@ -633,7 +665,7 @@ export class SharedCoreClient {
       const timer = setTimeout(() => {
         this.#settle(id, new Error('Shared core request timed out'));
         this.#sendCancel(id);
-      }, REQUEST_MS);
+      }, op === 'browser-chat' ? CHAT_REQUEST_MS : REQUEST_MS);
       const abort = signal ? () => {
         this.#sendCancel(id);
       } : undefined;
@@ -717,7 +749,7 @@ export class SharedCoreClient {
   }
 
   #spawnCore(root: string): ChildProcess {
-    const entrypoint = fileURLToPath(new URL('./cli.ts', import.meta.url));
+    const entrypoint = cliEntrypoint();
     const child = spawn(process.execPath, ['--experimental-strip-types', entrypoint, 'core', root], { detached: true, stdio: 'ignore', env: process.env });
     child.unref();
     child.on('error', () => undefined);

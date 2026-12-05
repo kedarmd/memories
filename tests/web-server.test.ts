@@ -31,7 +31,7 @@ test('browser API requires its local session token and rejects cross-origin or m
 
   const crossOrigin = await fetch(endpoint, { headers: { authorization: `Bearer ${token}`, origin: 'https://attacker.example' } });
   assert.equal(crossOrigin.status, 403);
-  const mutation = await fetch(endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, origin: url.origin } });
+  const mutation = await fetch(endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, origin: url.origin, 'content-type': 'application/json' }, body: '{}' });
   assert.equal(mutation.status, 405);
   const spoofedHost = await new Promise<number>((resolveStatus, reject) => {
     const request = httpRequest({ hostname: '127.0.0.1', port: Number(url.port), path: '/api/projects', method: 'GET',
@@ -104,6 +104,64 @@ test('browser API only routes explicitly scoped read operations and static asset
   assert.match(await page.text(), /Memories/);
   const symlink = await fetch(`${url.origin}/leak.txt`);
   assert.equal(symlink.status, 404);
+});
+
+test('browser API accepts only scoped review resolution and one-shot memory chat POSTs', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-web-post-'));
+  const webRoot = join(root, 'web');
+  mkdirSync(webRoot);
+  writeFileSync(join(webRoot, 'index.html'), '<main>Memories</main>');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const calls: Array<{ op: string; input: unknown }> = [];
+  const core: BrowserCore = { call: async (op, input) => { calls.push({ op, input }); return { projectId: 'proj', reviews: [] }; } };
+  const browser = createBrowserServer(core, { webRoot });
+  const link = await listenBrowser(browser);
+  t.after(async () => { await browser.close(); });
+  const url = new URL(link);
+  const headers = { authorization: `Bearer ${url.hash.slice(1)}`, 'content-type': 'application/json' };
+  const deniedOrigin = await fetch(`${url.origin}/api/projects/proj/reviews`, { method: 'POST', headers: { ...headers, origin: 'https://attacker.example' }, body: JSON.stringify({}) });
+  assert.equal(deniedOrigin.status, 403);
+  const mismatch = await fetch(`${url.origin}/api/projects/proj/reviews`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'other', reviewId: 'review-1', resolution: 'dismiss', rationale: 'Reviewed', reviewer: 'Owner' }) });
+  assert.equal(mismatch.status, 400);
+  const review = await fetch(`${url.origin}/api/projects/proj/reviews`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'proj', reviewId: 'review-1', resolution: 'dismiss', rationale: 'Reviewed', reviewer: 'Owner' }) });
+  assert.equal(review.status, 200);
+  const chat = await fetch(`${url.origin}/api/projects/proj/chat`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'proj', query: 'What changed?', allowInference: false }) });
+  assert.equal(chat.status, 200);
+  assert.deepEqual(calls, [
+    { op: 'browser-review-resolve', input: { projectId: 'proj', reviewId: 'review-1', resolution: 'dismiss', rationale: 'Reviewed', reviewer: 'Owner' } },
+    { op: 'browser-chat', input: { projectId: 'proj', query: 'What changed?', allowInference: false } },
+  ]);
+  const tooLarge = await fetch(`${url.origin}/api/projects/proj/chat`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'proj', query: 'x'.repeat(17_000), allowInference: false }) });
+  assert.equal(tooLarge.status, 413);
+});
+
+test('browser disconnect cancels the scoped core chat request', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-web-cancel-'));
+  const webRoot = join(root, 'web');
+  mkdirSync(webRoot);
+  writeFileSync(join(webRoot, 'index.html'), '<main>Memories</main>');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let coreSignal: AbortSignal | undefined;
+  const core: BrowserCore = { call: async (_op, _input, signal) => {
+    coreSignal = signal;
+    return await new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }));
+  } };
+  const browser = createBrowserServer(core, { webRoot });
+  const link = await listenBrowser(browser);
+  t.after(async () => { await browser.close(); });
+  const url = new URL(link);
+  const controller = new AbortController();
+  const pending = fetch(`${url.origin}/api/projects/proj/chat`, {
+    method: 'POST', signal: controller.signal,
+    headers: { authorization: `Bearer ${url.hash.slice(1)}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ projectId: 'proj', query: 'Question', allowInference: true }),
+  });
+  for (let count = 0; count < 50 && !coreSignal; count++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(coreSignal, 'the scoped browser request reached the shared core');
+  controller.abort();
+  await assert.rejects(pending);
+  for (let count = 0; count < 50 && !coreSignal?.aborted; count++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(coreSignal?.aborted, true);
 });
 
 test('browser read models retain project/task scope and persisted checkpoint status', (t) => {

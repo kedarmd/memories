@@ -161,6 +161,7 @@ export const knowledgeReviews = sqliteTable('knowledge_reviews', {
   reason: text('reason').notNull(),
   resolution: text('resolution'),
   rationale: text('rationale'),
+  reviewer: text('reviewer'),
   resolvedAt: text('resolved_at'),
 });
 

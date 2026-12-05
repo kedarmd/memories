@@ -1,0 +1,1 @@
+ALTER TABLE `knowledge_reviews` ADD `reviewer` text;
