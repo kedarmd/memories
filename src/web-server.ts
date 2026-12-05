@@ -5,7 +5,7 @@ import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type { SharedCoreClient } from './shared-core.ts';
-import { browserProjectPageInput, browserTaskPageInput } from './storage.ts';
+import { browserProjectListInput, browserTaskPageInput } from './storage.ts';
 
 const DEFAULT_WEB_ROOT = fileURLToPath(new URL('../web-dist/', import.meta.url));
 const MAX_URL_BYTES = 2_048;
@@ -18,7 +18,7 @@ const mimeTypes: Record<string, string> = {
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 };
 
-type BrowserOperation = 'browser-projects' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search' | 'browser-review-resolve' | 'browser-chat';
+type BrowserOperation = 'browser-projects' | 'project-list' | 'project-preview' | 'project-register' | 'project-update-preview' | 'project-update' | 'project-archive' | 'project-restore' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search' | 'browser-review-resolve' | 'browser-chat';
 export type BrowserCore = Pick<SharedCoreClient, 'call'>;
 export type BrowserServer = {
   server: Server;
@@ -66,17 +66,30 @@ function staticPath(urlPath: string, webRoot: string): string | null {
 async function routeApi(request: IncomingMessage, response: ServerResponse, core: BrowserCore, signal: AbortSignal): Promise<void> {
   const parsed = new URL(request.url ?? '/', 'http://127.0.0.1');
   const parts = parsed.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
-  const scopedPost = parts.length === 4 && parts[0] === 'api' && parts[1] === 'projects' && ['reviews', 'chat'].includes(parts[3] ?? '');
-  if (request.method !== 'GET' && !(request.method === 'POST' && scopedPost)) {
+  const scopedPost = parts.length === 4 && parts[0] === 'api' && parts[1] === 'projects' && ['reviews', 'chat', 'archive', 'restore', 'settings', 'settings-preview'].includes(parts[3] ?? '');
+  const projectManagementPost = parts.length === 3 && parts[0] === 'api' && parts[1] === 'projects' && ['preview', 'register'].includes(parts[2] ?? '');
+  if (request.method !== 'GET' && !(request.method === 'POST' && (scopedPost || projectManagementPost))) {
     sendJson(response, 405, { error: 'method_not_allowed' });
     return;
   }
   let result: unknown;
   let operation: BrowserOperation;
   let input: unknown;
-  if (parts.length === 2 && parts[1] === 'projects') {
-    operation = 'browser-projects';
-    input = browserProjectPageInput.parse(Object.fromEntries(parsed.searchParams));
+  if (parts.length === 3 && parts[1] === 'projects' && parts[2] === 'preview' && request.method === 'POST') {
+    operation = 'project-preview';
+    input = z.object({ path: z.string().trim().min(1).max(2_000) }).strict().parse(await readBody(request));
+  } else if (parts.length === 3 && parts[1] === 'projects' && parts[2] === 'register' && request.method === 'POST') {
+    operation = 'project-register';
+    input = z.object({ path: z.string().trim().min(1).max(2_000), id, name: z.string().trim().min(1).max(160), branch: z.string().trim().max(240).nullable(), initialRefresh: z.boolean() }).strict().parse(await readBody(request));
+  } else if (parts.length === 2 && parts[1] === 'projects') {
+    const page = browserProjectListInput.parse(Object.fromEntries(parsed.searchParams));
+    if (page.archived) {
+      operation = 'project-list';
+      input = page;
+    } else {
+      operation = 'browser-projects';
+      input = { offset: page.offset, limit: page.limit };
+    }
   } else if (parts.length === 3 && parts[1] === 'projects') {
     operation = 'browser-project';
     input = taskScope.parse({ projectId: parts[2] });
@@ -103,6 +116,20 @@ async function routeApi(request: IncomingMessage, response: ServerResponse, core
     operation = 'browser-chat';
     input = z.object({ projectId: id, query: z.string().trim().min(1).max(500), taskId: id.optional(), allowInference: z.boolean() })
       .strict().refine((value) => value.projectId === parts[2], 'Chat project does not match path scope').parse(await readBody(request));
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'archive' && request.method === 'POST') {
+    operation = 'project-archive';
+    input = taskScope.parse({ projectId: parts[2] });
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'restore' && request.method === 'POST') {
+    operation = 'project-restore';
+    input = taskScope.parse({ projectId: parts[2] });
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'settings' && request.method === 'POST') {
+    operation = 'project-update';
+    input = z.object({ projectId: id, name: z.string().trim().min(1).max(160).optional(), path: z.string().trim().min(1).max(2_000).optional(), branch: z.string().trim().min(1).max(240).optional() })
+      .strict().refine((value) => value.projectId === parts[2], 'Project settings do not match path scope').parse(await readBody(request));
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'settings-preview' && request.method === 'POST') {
+    operation = 'project-update-preview';
+    input = z.object({ projectId: id, path: z.string().trim().min(1).max(2_000).optional(), branch: z.string().trim().min(1).max(240).optional() })
+      .strict().refine((value) => value.projectId === parts[2], 'Project settings do not match path scope').parse(await readBody(request));
   } else {
     if (request.method === 'POST') { sendJson(response, 405, { error: 'method_not_allowed' }); return; }
     sendJson(response, 404, { error: 'not_found' });

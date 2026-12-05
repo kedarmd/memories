@@ -32,6 +32,13 @@ const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9
 const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
   z.object({ op: z.literal('register-project'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-list'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-preview'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-register'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-update-preview'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-update'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-archive'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-restore'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-create'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
@@ -106,12 +113,12 @@ function classify(error: unknown): { code: string; message: string } {
   return { code, message };
 }
 
-function withInvocationGate<T>(dataRoot: string, operation: () => T): T {
+async function withInvocationGate<T>(dataRoot: string, operation: () => T | Promise<T>): Promise<T> {
   const gate = new Database(join(dataRoot, '.memories-invocation-gate.sqlite'));
   gate.pragma('busy_timeout = 10000');
   try {
     gate.exec('BEGIN IMMEDIATE');
-    const result = operation();
+    const result = await operation();
     gate.exec('COMMIT');
     return result;
   } catch (error) {
@@ -450,13 +457,31 @@ async function runCore(root: string): Promise<void> {
       let revokeRefreshAll = false;
       const result = await Effect.runPromise(Effect.tryPromise({
         try: async () => {
+          const requireActiveProject = (raw: unknown): string => {
+            const { projectId } = z.object({ projectId: z.string().trim().min(1).max(120) }).parse(raw);
+            if (store.projectArchived(projectId)) throw new Error(`Project ${projectId} is archived; restore it before writing or starting work.`);
+            return projectId;
+          };
           switch (request.op) {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
             case 'register-project': return store.registerProject(request.input as RegisterProject);
-            case 'task-create': return store.createTask(request.input as CreateTask);
-            case 'session-associate': return store.associateSession(request.input as AssociateSession);
-            case 'checkpoint-save': return store.saveCheckpoint(request.input as SaveCheckpoint);
-            case 'checkpoint-update': return store.updateCheckpoint(request.input as UpdateCheckpoint);
+            case 'project-list': return store.listProjects(request.input);
+            case 'project-preview': return store.previewBrowserProject(request.input);
+            case 'project-register': return withInvocationGate(endpoint.root, async () => store.registerBrowserProject(request.input, () => closing || cancelled.has(id)));
+            case 'project-update-preview': return withInvocationGate(endpoint.root, () => store.previewProjectUpdate(request.input));
+            case 'project-update': return withInvocationGate(endpoint.root, () => {
+              if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before changing project settings.');
+              return store.updateProject(request.input);
+            });
+            case 'project-archive': return withInvocationGate(endpoint.root, () => {
+              if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before archiving a project.');
+              return store.archiveProject(request.input);
+            });
+            case 'project-restore': return withInvocationGate(endpoint.root, () => store.restoreProject(request.input));
+            case 'task-create': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.createTask(request.input as CreateTask); });
+            case 'session-associate': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.associateSession(request.input as AssociateSession); });
+            case 'checkpoint-save': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.saveCheckpoint(request.input as SaveCheckpoint); });
+            case 'checkpoint-update': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.updateCheckpoint(request.input as UpdateCheckpoint); });
             case 'task-load': return store.loadTask(request.input as LoadTask);
             case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
             case 'executor-configure': {
@@ -486,46 +511,49 @@ async function runCore(root: string): Promise<void> {
             }
             case 'extraction-enqueue': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.enqueueExtraction(request.input);
+              return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.enqueueExtraction(request.input); });
             }
             case 'extraction-inspect': return store.inspectExtraction(request.input);
             case 'extraction-retry': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.retryExtraction(request.input);
+              return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.retryExtraction(request.input); });
             }
-            case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
+            case 'extraction-delete': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.deleteExtractionArtifacts(request.input); });
             case 'refresh-provider-configure': return withInvocationGate(endpoint.root, () => {
+              requireActiveProject(request.input);
               const configured = store.knowledge.configureProvider(request.input, store.executorSelection());
               if (configured.changed) revokeRefreshProjectId = configured.projectId;
               return configured;
             });
             case 'refresh-provider-disable': return withInvocationGate(endpoint.root, () => {
+              requireActiveProject(request.input);
               const disabled = store.knowledge.disableProvider(request.input);
               revokeRefreshProjectId = disabled.projectId;
               return disabled;
             });
-            case 'refresh-configure': return withInvocationGate(endpoint.root, () => store.knowledge.configure(request.input));
+            case 'refresh-configure': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.knowledge.configure(request.input); });
             case 'refresh-enqueue': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id));
+              return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id)); });
             }
             case 'refresh-inspect': return store.knowledge.inspectJob(request.input);
             case 'refresh-retry': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.knowledge.retry(request.input, () => closing || cancelled.has(id));
+              return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.retry(request.input, () => closing || cancelled.has(id)); });
             }
             case 'knowledge-inspect': return store.knowledge.inspect(request.input);
             case 'knowledge-search': return store.knowledge.search(request.input);
-            case 'knowledge-review': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'knowledge-review': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.resolve(request.input, () => closing || cancelled.has(id)); });
             case 'browser-projects': return store.listProjects(request.input);
             case 'browser-project': return store.getProject(request.input);
             case 'browser-tasks': return store.listTasks(request.input);
             case 'browser-task': return store.loadTask(request.input);
             case 'browser-knowledge': return store.knowledge.inspectStored(request.input);
             case 'browser-search': return store.knowledge.searchStored(request.input);
-            case 'browser-review-resolve': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'browser-review-resolve': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.resolve(request.input, () => closing || cancelled.has(id)); });
             case 'browser-chat': {
               const input = z.object({ projectId: z.string().min(1).max(120), query: z.string().trim().min(1).max(500), taskId: z.string().min(1).max(120).optional(), allowInference: z.boolean() }).strict().parse(request.input);
+              if (input.allowInference) requireActiveProject(input);
               // Bind consent to the globally approved model generation when
               // this request enters the core, before retrieval/preflight work.
               const approvedSelection = input.allowInference ? store.executorSelection() : null;

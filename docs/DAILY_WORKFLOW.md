@@ -18,6 +18,24 @@ memories install all --apply
 
 If you pass `--data-dir DIR` during installation, the installed launcher remembers that root for CLI and capture commands when `MEMORIES_DATA_DIR` is unset. An explicit `MEMORIES_DATA_DIR` still overrides the installed default. Disable and uninstall read the recorded root from `~/.local/bin/memories-install.json`, so use the same home and configuration environment used during installation.
 
+## Register and manage projects
+
+From a Git repository (including a nested directory), run `memories register-project` in a terminal. Memories detects the canonical Git root, suggests an editable project ID and display name, and asks before saving. Cancel, EOF, or Ctrl+C before confirmation leaves the registry unchanged. For automation, the existing JSON stdin and `--input FILE` forms remain available:
+
+```sh
+printf '%s\n' '{"id":"memories","name":"Memories","gitRoot":"/absolute/path/to/memories"}' | memories register-project
+memories register-project --input project.json
+memories projects
+memories projects --archived
+printf '%s\n' '{"projectId":"memories","name":"Memories tools","branch":"main"}' | memories project-update
+printf '%s\n' '{"projectId":"memories"}' | memories project-archive --confirm
+printf '%s\n' '{"projectId":"memories"}' | memories project-restore
+```
+
+Project updates can change a display name, local repository path, and/or configured branch. A proposed root must resolve to the same verifiable Git common directory; a different or uninspectable identity is rejected. Before a root change, queued/running work must finish. Confirming a root change invalidates active session associations and revokes that project's repository-source consent. Archive is reversible and retains tasks, checkpoints, documentation and evidence. It removes active session associations and repository-source consent, and refuses to proceed while extraction or refresh work is queued or running; wait for those jobs to finish or fail, inspect them, then retry. Archived history is readable in the browser, while new project-scoped writes and inference remain blocked until restore. Restore does not resume jobs or restore provider consent.
+
+In the browser, use **Add project** to inspect a local repository directory, review the resolved Git root, suggested identity and optional branch, then confirm. The optional first refresh is local-only. Project settings validates the root and branch before presenting the consequences for confirmation. Use **Archived** in the selector to inspect or restore saved project history.
+
 ### Upgrade from a checkout installation
 
 Before replacing an earlier checkout install with the npm package, run the old installer's uninstall command while that checkout and its original home/configuration environment are still available. This removes only entries the old installer recorded as its own and preserves the database. Then install the package and register the same custom data root again:

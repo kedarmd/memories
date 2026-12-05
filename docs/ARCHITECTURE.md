@@ -36,7 +36,7 @@ Suggested logical modules (modular monolith; not microservices):
 
 | Module | Owns | Must not own |
 |---|---|---|
-| Project/workspace registry | Stable IDs, repo roots, worktrees, primary branch | Harness-specific parsing |
+| Project/workspace registry | Stable IDs, repo roots, worktrees, primary branch, active/archive state and identity-checked settings | Harness-specific parsing |
 | Task/session registry | Stable task/session IDs and associations | External issue authentication |
 | Knowledge store | Current docs, task memories, checkpoints, provenance, freshness | LLM prompt construction |
 | Retrieval | Scoped SQL/FTS5, deduplication, evidence packaging | Agent-specific tool syntax |
@@ -136,6 +136,7 @@ The UI's simple search is deterministic and no-LLM. Temporary memory-only chat r
 - On-demand startup must coordinate simultaneous callers, reuse the existing core across projects, handle stale ownership/crashes, and stay alive while clients or pending jobs require it. Shut down when idle with no outstanding work. The first implementation gate exercises two real MCP clients plus CLI, multi-project isolation, protocol lifecycle/errors, and restart recovery. F5 JSON IPC is not MCP evidence. Exact production IPC/HTTP and ownership strategy remains subject to that gate.
 - The core and database stay usable if the default headless agent is unavailable; AI-dependent jobs show actionable errors, without silently switching providers.
 - Respect project isolation on every request and every background job. Limit local network exposure; authenticate/authorize local API access as justified by the host threat model. Never assume localhost alone solves all security concerns.
+- Project archive and settings changes cross the shared-core invocation gate. Archive is non-destructive, rejects queued/running extraction or refresh work, and invalidates active session associations before committing the archive state. Root changes require the same verifiable Git common directory, reject active jobs, invalidate session associations, and revoke project repository-source consent. Restoring a project does not resume work or recreate consent. Archived reads remain available; project-scoped writes and inference remain gated until restore.
 - The browser explorer binds only to IPv4 loopback and exposes bounded project/task/document/search routes plus narrowly scoped POST routes for review resolution and temporary chat. A reusable-per-process random bearer token is delivered in the URL fragment, moved into browser session storage, and removed from the address bar; the API checks the token, Host, and any supplied Origin/Fetch Metadata. It does not enable CORS. Review writes reuse the existing pinned-ref, single-resolution transaction. Chat calls no model unless the user opts in for that request; it never reads Git or repository files and does not persist the conversation. Starting the app can resume previously authorized queued work through the normal worker lifecycle.
 
 ## 10. Explicitly deferred

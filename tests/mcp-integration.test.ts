@@ -31,6 +31,26 @@ test('core identity rejects incompatible IPC protocols and canonical roots', () 
   assert.throws(() => parseCoreIdentity(identity, '/synthetic/other-root'));
 });
 
+test('shared core archives project data without deleting history and rejects writes until restore', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'memories-project-archive-'));
+  const client = new SharedCoreClient(root);
+  t.after(async () => { client.close(); await rm(root, { recursive: true, force: true }); });
+  await client.connect();
+  await client.call('register-project', { id: 'project-archive', name: 'Archive fixture' });
+  await client.call('task-create', { projectId: 'project-archive', id: 'archive-task', objective: 'Preserve a saved checkpoint' });
+  await client.call('session-associate', { projectId: 'project-archive', taskId: 'archive-task', sessionId: 'archive-session', sessionAgent: 'codex', workspace: '/synthetic' });
+  await client.call('checkpoint-save', { projectId: 'project-archive', taskId: 'archive-task', dedupeKey: 'archive-checkpoint', summary: 'Keep this history', details: 'The checkpoint remains inspectable while archived.', sessionAgent: 'codex', sessionId: 'archive-session', workspace: '/synthetic', coverage: { status: 'partial', notes: '' }, sources: [] });
+  await client.call('project-archive', { projectId: 'project-archive' });
+  await assert.rejects(client.call('task-create', { projectId: 'project-archive', id: 'blocked-task', objective: 'Must remain blocked' }), /archived/);
+  const history = await client.call('task-load', { projectId: 'project-archive', taskId: 'archive-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(history.checkpoints[0]?.summary, 'Keep this history');
+  const archived = await client.call('project-list', { archived: true, offset: 0, limit: 10 }) as { items: Array<{ id: string; archivedAt: string | null }> };
+  assert.equal(archived.items[0]?.id, 'project-archive');
+  assert.ok(archived.items[0]?.archivedAt);
+  await client.call('project-restore', { projectId: 'project-archive' });
+  await client.call('task-create', { projectId: 'project-archive', id: 'restored-task', objective: 'Allowed after restore' });
+});
+
 test('browser chat binds provider consent to its request and drains the real runner before revocation completes', async (t) => {
   if (process.platform !== 'linux') { t.skip('Shared process ownership is verified on Linux'); return; }
   const root = await mkdtemp(join(tmpdir(), 'memories-browser-chat-consent-'));

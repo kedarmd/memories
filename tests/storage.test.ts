@@ -322,11 +322,46 @@ test('migration upgrade preserves existing identity and checkpoint rows and is r
     const packet = store.loadTask({ projectId: 'p-old', taskId: 't-old' });
     assert.equal(packet?.task.id, 't-old');
     assert.equal(packet?.checkpoints[0]?.id, 'cp-old');
+    assert.equal(store.listProjects().items[0]?.archivedAt, null, 'legacy projects remain active after the additive migration');
     assert.deepEqual(packet?.checkpoints[0]?.coverage, { status: 'unknown', notes: 'Migration backfill; coverage was not recorded.' });
     assert.deepEqual(packet?.checkpoints[0]?.sources, []);
     store.close();
     store = new MemoriesStore(root);
     assert.equal(store.loadTask({ projectId: 'p-old', taskId: 't-old' })?.checkpoints[0]?.id, 'cp-old');
+    store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('archive is reversible, preserves history and invalidates the active association', () => {
+  const root = fixture();
+  try {
+    const store = new MemoriesStore(root);
+    store.registerProject(project('archive-me'));
+    store.createTask(task('archive-me', 'archive-task'));
+    store.associateSession({ projectId: 'archive-me', taskId: 'archive-task', sessionId: 'archive-session', sessionAgent: 'codex', workspace: '/synthetic' });
+    const saved = store.saveCheckpoint(checkpoint('archive-me', 'archive-task'));
+    const queue = new Database(store.databasePath);
+    queue.prepare('INSERT INTO knowledge_projects(project_id,branch) VALUES(?,?)').run('archive-me', 'main');
+    queue.prepare('INSERT INTO refresh_provider_settings(project_id,model,categories,version,selection_version) VALUES(?,?,?,?,?)')
+      .run('archive-me', 'fixture-model', '{}', 'fixture-consent', 'fixture-selection');
+    queue.prepare("INSERT INTO refresh_jobs(id,project_id,branch,revision,status,created_at) VALUES(?,?,?,1,'queued',?)")
+      .run('pending-refresh', 'archive-me', 'main', '2026-01-01T00:00:00.000Z');
+    queue.close();
+    assert.throws(() => store.archiveProject({ projectId: 'archive-me' }), /queued or running work/);
+    const clearQueue = new Database(store.databasePath);
+    clearQueue.prepare('DELETE FROM refresh_jobs WHERE id=?').run('pending-refresh');
+    clearQueue.close();
+    assert.deepEqual(store.archiveProject({ projectId: 'archive-me' }), { projectId: 'archive-me', archived: true, changed: true });
+    assert.equal(store.projectArchived('archive-me'), true);
+    const consent = new Database(store.databasePath);
+    assert.equal((consent.prepare('SELECT count(*) AS n FROM refresh_provider_settings WHERE project_id=?').get('archive-me') as { n: number }).n, 0);
+    consent.close();
+    assert.equal(store.loadTask({ projectId: 'archive-me', taskId: 'archive-task' })?.checkpoints[0]?.id, saved.id);
+    assert.equal(store.listProjects().total, 0);
+    assert.equal(store.listProjects({ archived: true }).items[0]?.id, 'archive-me');
+    assert.deepEqual(store.restoreProject({ projectId: 'archive-me' }), { projectId: 'archive-me', archived: false, changed: true });
+    assert.equal(store.projectArchived('archive-me'), false);
+    assert.throws(() => store.updateCheckpoint(checkpoint('archive-me', 'archive-task', 'new-after-restore')), /not actively associated/);
     store.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

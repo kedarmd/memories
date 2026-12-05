@@ -135,6 +135,44 @@ test('browser API accepts only scoped review resolution and one-shot memory chat
   assert.equal(tooLarge.status, 413);
 });
 
+test('browser project onboarding and archive routes are narrow, authenticated core operations', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-web-projects-'));
+  const webRoot = join(root, 'web');
+  mkdirSync(webRoot);
+  writeFileSync(join(webRoot, 'index.html'), '<main>Memories</main>');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const calls: Array<{ op: string; input: unknown }> = [];
+  const core: BrowserCore = { call: async (op, input) => { calls.push({ op, input }); return { ok: true }; } };
+  const browser = createBrowserServer(core, { webRoot });
+  const link = await listenBrowser(browser);
+  t.after(async () => { await browser.close(); });
+  const url = new URL(link);
+  const headers = { authorization: `Bearer ${url.hash.slice(1)}`, 'content-type': 'application/json', origin: url.origin };
+  const preview = await fetch(`${url.origin}/api/projects/preview`, { method: 'POST', headers, body: JSON.stringify({ path: '/tmp/example' }) });
+  assert.equal(preview.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-preview', input: { path: '/tmp/example' } });
+  const registration = await fetch(`${url.origin}/api/projects/register`, { method: 'POST', headers, body: JSON.stringify({ path: '/tmp/example', id: 'example', name: 'Example', branch: null, initialRefresh: false }) });
+  assert.equal(registration.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-register', input: { path: '/tmp/example', id: 'example', name: 'Example', branch: null, initialRefresh: false } });
+  const archive = await fetch(`${url.origin}/api/projects/example/archive`, { method: 'POST', headers, body: '{}' });
+  assert.equal(archive.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-archive', input: { projectId: 'example' } });
+  const restore = await fetch(`${url.origin}/api/projects/example/restore`, { method: 'POST', headers, body: '{}' });
+  assert.equal(restore.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-restore', input: { projectId: 'example' } });
+  const settingsPreview = await fetch(`${url.origin}/api/projects/example/settings-preview`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'example', path: '/tmp/worktree' }) });
+  assert.equal(settingsPreview.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-update-preview', input: { projectId: 'example', path: '/tmp/worktree' } });
+  const settings = await fetch(`${url.origin}/api/projects/example/settings`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'example', name: 'Renamed' }) });
+  assert.equal(settings.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-update', input: { projectId: 'example', name: 'Renamed' } });
+  const list = await fetch(`${url.origin}/api/projects?archived=true`, { headers });
+  assert.equal(list.status, 200);
+  assert.deepEqual(calls.at(-1), { op: 'project-list', input: { offset: 0, limit: 50, archived: true } });
+  const arbitraryPath = await fetch(`${url.origin}/api/files?path=/etc/passwd`, { headers });
+  assert.equal(arbitraryPath.status, 404);
+});
+
 test('browser disconnect cancels the scoped core chat request', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'memories-web-cancel-'));
   const webRoot = join(root, 'web');
