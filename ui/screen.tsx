@@ -4,11 +4,10 @@ import {
   AlertCircle, ArrowDownRight, BookOpenText, Check, ChevronRight, CircleHelp,
   FileCode2, FolderKanban, HardDrive, History, Layers3, LockKeyhole, Search, Send, Sparkles, X,
 } from 'lucide-react';
-import { api, apiPost, type ChatResult, type Knowledge, type Page, type Project, type ProjectDetail, type ProjectSection, type RefreshActivity, type SearchResult, type Task, type TaskRecord } from './api.ts';
+import { api, apiPost, type ChatResult, type Knowledge, type KnowledgeCoverage, type Page, type Project, type ProjectDetail, type ProjectSection, type RefreshActivity, type SearchResult, type Task, type TaskRecord } from './api.ts';
 import { RequestGate } from './request-gate.ts';
 
 type View = 'overview' | 'knowledge' | 'tasks' | 'search' | 'activity' | 'chat';
-const categories = ['architecture', 'modules', 'conventions', 'integrations', 'business'];
 const categoryLabels: Record<string, string> = { architecture: 'Architecture', modules: 'Modules', conventions: 'Conventions', integrations: 'Integrations', business: 'Business logic' };
 const navigation: Array<{ id: View; label: string; icon: typeof FolderKanban }> = [
   { id: 'overview', label: 'Overview', icon: FolderKanban }, { id: 'knowledge', label: 'Knowledge', icon: BookOpenText },
@@ -44,6 +43,69 @@ function EmptyState({ title, children, icon: Icon = CircleHelp }: { title: strin
   return <div className="empty-state"><div><Icon size={22} aria-hidden="true"/><strong>{title}</strong>{children}</div></div>;
 }
 
+function CoverageSummary({ coverage, inventory, compact = false }: {
+  coverage: KnowledgeCoverage | undefined;
+  inventory: Knowledge['inventory'] | undefined;
+  compact?: boolean;
+}) {
+  if (!coverage) return <p className="small-meta coverage-unavailable">Coverage breakdown is unavailable for this saved refresh.</p>;
+  const inventoryStatus = coverage.inventory.status;
+  const providerStatus = coverage.providerInput.status;
+  const docStatus = coverage.documentation.status;
+  const verificationStatus = coverage.verification.status;
+  const statuses = [
+    { label: 'Inventory', value: `${coverage.inventory.eligibleFiles} of ${coverage.inventory.totalFiles} files`, status: inventoryStatus },
+    { label: 'Provider input', value: providerStatus === 'none' ? 'No provider input' : `${coverage.providerInput.sourceFiles} files · ${coverage.providerInput.inputBytes.toLocaleString()} bytes`, status: providerStatus },
+    { label: 'Documentation', value: `${coverage.documentation.acceptedDocuments} accepted · ${coverage.documentation.citedFiles}/${coverage.documentation.totalEligibleFiles} inventoried files cited`, status: docStatus },
+    { label: 'Review & verification', value: `${coverage.verification.humanAcceptedDocuments} accepted · ${coverage.verification.sourceValidatedDocuments} source-validated · ${coverage.verification.proposedDocuments} proposed`, status: verificationStatus },
+  ];
+  const omissions = [...coverage.inventory.omissions, ...coverage.providerInput.omissions, ...coverage.documentation.omissions];
+  return <section className={`coverage-summary${compact ? ' compact' : ''}`} aria-label="Knowledge coverage">
+    <div className="coverage-heading"><strong>Coverage</strong><span className="small-meta">Inventory, model input, documents and review are tracked separately.</span></div>
+    <div className="coverage-grid">{statuses.map((item) => <div className="coverage-cell" key={item.label}>
+      <div className="summary-label">{item.label}</div><div className="summary-value">{item.value}</div>
+      <span className={stateTone(item.status)}>{humanState(item.status)}</span>
+    </div>)}</div>
+    {inventory && <p className="small-meta coverage-inventory-note">Source inventory is retained separately ({inventory.observations} observations across {inventory.eligibleFiles} eligible files); it is not published documentation.</p>}
+    {omissions.length > 0 && <details className="coverage-omissions"><summary>{omissions.length} coverage note{omissions.length === 1 ? '' : 's'}</summary><ul>{omissions.map((note, index) => <li key={`${note}-${index}`}>{note}</li>)}</ul></details>}
+  </section>;
+}
+
+type TopicNode<T> = { item: T; children: TopicNode<T>[] };
+function buildTopicTree<T extends { id: string; parentId?: string | null; title?: string; markdown?: string }>(items: T[]): TopicNode<T>[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const children = new Map<string, T[]>();
+  for (const item of items) {
+    if (!item.parentId || !byId.has(item.parentId) || item.parentId === item.id) continue;
+    const siblings = children.get(item.parentId) ?? [];
+    siblings.push(item); children.set(item.parentId, siblings);
+  }
+  const compare = (a: T, b: T) => sectionTitle(a).localeCompare(sectionTitle(b));
+  const roots = items.filter((item) => !item.parentId || !byId.has(item.parentId) || item.parentId === item.id).sort(compare);
+  if (roots.length === 0) roots.push(...[...items].sort(compare));
+  const visited = new Set<string>();
+  const build = (item: T): TopicNode<T> | null => {
+    if (visited.has(item.id)) return null;
+    visited.add(item.id);
+    return { item, children: (children.get(item.id) ?? []).sort(compare).flatMap((child) => {
+      const node = build(child); return node ? [node] : [];
+    }) };
+  };
+  const tree = roots.flatMap((item) => { const node = build(item); return node ? [node] : []; });
+  // Malformed legacy cycles remain reachable as top-level entries instead of disappearing.
+  for (const item of [...items].sort(compare)) if (!visited.has(item.id)) { const node = build(item); if (node) tree.push(node); }
+  return tree;
+}
+
+function TopicNavigation({ items, selectedId, onSelect }: { items: ProjectSection[]; selectedId: string; onSelect: (id: string) => void }) {
+  const render = (nodes: TopicNode<ProjectSection>[]) => <ul className="doc-tree">{nodes.map(({ item, children }) => <li key={item.id}>
+    <button className="doc-item" aria-current={selectedId === item.id ? 'page' : undefined} type="button" onClick={() => onSelect(item.id)}>
+      <span>{sectionTitle(item)}</span><span className="doc-item-meta">{categoryLabels[item.category] ?? item.category}</span>
+    </button>{children.length > 0 && render(children)}
+  </li>)}</ul>;
+  return <nav className="panel doc-nav" aria-label="Project documentation topics">{render(buildTopicTree(items))}</nav>;
+}
+
 function Citation({ source }: { source: ProjectSection['citation'] }) {
   const range = 'startLine' in source && 'endLine' in source ? `:${String(source.startLine)}-${String(source.endLine)}` : '';
   return <span className="citation" title={`${source.path}${range} · ${source.commit} · ${source.blob}`}><FileCode2 size={12} aria-hidden="true"/><span>{source.path}{range}</span><span aria-hidden="true">·</span><span>{shortCommit(source.commit)}</span></span>;
@@ -59,6 +121,7 @@ function RefreshEvidence({ job, compact = false }: { job: RefreshActivity; compa
       {job.evidence ? <span>Recorded evidence coverage: {job.evidence.coverage}</span> : <span>No evidence snapshot recorded</span>}
       {job.sourceScope ? <span>Scoped to {job.sourceScope.length} selected source path{job.sourceScope.length === 1 ? '' : 's'}</span> : <span>No explicit path scope recorded</span>}
     </div>
+    {job.coverage && <CoverageSummary coverage={job.coverage} inventory={undefined} compact={compact}/>}
     {!compact && job.sourceScope && <details><summary>Selected source paths ({job.sourceScope.length})</summary><ul>{job.sourceScope.map((path) => <li key={path}><code>{path}</code></li>)}</ul></details>}
     {!compact && job.evidence?.notes.map((note, index) => <p className="small-meta" key={`${job.id}-note-${index}`}>{note}</p>)}
     {job.attempts.length ? <div className="attempt-list"><strong>{job.attempts.length} recorded attempt{job.attempts.length === 1 ? '' : 's'}</strong>
@@ -67,10 +130,11 @@ function RefreshEvidence({ job, compact = false }: { job: RefreshActivity; compa
   </div>;
 }
 
-type StoredReviewSnapshot = { commit: string; base: string | null; mode: string; coverage: string; notes: string[]; sections: Array<{
+type StoredReviewSnapshot = { commit: string; base: string | null; mode: string; coverage: string; notes: string[]; inventoryFiles?: number; sections?: Array<{
   id: string; title?: string; category: string; markdown: string; citation: ProjectSection['citation']; citations?: NonNullable<ProjectSection['citations']>;
 }> };
-type StoredReviewProposal = { status: string; sections: Array<{ title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']> }>; observations: Array<{
+type ProposedTopic = { id: string; parentId: string | null; documentKey?: string; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']>; previous?: StoredReviewProposal['sections'][number]['previous'] };
+type StoredReviewProposal = { status: string; coverage?: KnowledgeCoverage; sections: Array<{ documentKey?: string; parentKey?: string | null; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']>; previous?: { title: string; markdown: string; sourcePaths: string[]; citations: ReviewCitation[]; omittedSourcePaths: string[] } }>; observations: Array<{
   proposalId: string; explanation: string; citations: NonNullable<ProjectSection['citations']>;
 }>; uncertainties: string[] };
 
@@ -88,20 +152,38 @@ function ReviewCitations({ citations }: { citations?: ReviewCitation[] }) {
 function ReviewEvidence({ snapshotText, proposalText }: { snapshotText: string | null; proposalText: string | null }) {
   const snapshot = parseStoredJson<StoredReviewSnapshot>(snapshotText);
   const proposal = parseStoredJson<StoredReviewProposal>(proposalText);
+  const proposalTopics: ProposedTopic[] = proposal?.sections.map((section, index) => ({
+    ...section, id: section.documentKey ?? `proposal-${index}`, parentId: section.parentKey ?? null,
+  })) ?? [];
   return <div className="review-evidence">
-    {snapshot && <details><summary>Previous evidence · {snapshot.sections.length} stored section{snapshot.sections.length === 1 ? '' : 's'}</summary>
+    {snapshot && <details><summary>Previous evidence · {snapshot.inventoryFiles ?? snapshot.sections?.length ?? 0} inventory observation{(snapshot.inventoryFiles ?? snapshot.sections?.length ?? 0) === 1 ? '' : 's'}</summary>
       <p className="small-meta">Observed commit {shortCommit(snapshot.commit)}{snapshot.base ? ` from ${shortCommit(snapshot.base)}` : ' · initial snapshot'} · {snapshot.mode} scan · {snapshot.coverage} coverage. This is a saved scan snapshot; current repository files are not read here.</p>
       {snapshot.notes.map((note, index) => <p className="small-meta" key={`snapshot-note-${index}`}>{note}</p>)}
-      {snapshot.sections.map((section) => <article className="result-card" key={section.id}><h3 className="result-title">{section.title ?? section.id} <span className="small-meta">· {section.category}</span></h3><p className="result-text">{section.markdown}</p><ReviewCitations citations={section.citations ?? [section.citation]}/></article>)}
+      {(snapshot.sections ?? []).slice(0, 20).map((section) => <article className="result-card" key={section.id}><h3 className="result-title">{section.title ?? section.id} <span className="small-meta">· {section.category}</span></h3><p className="result-text">{section.markdown}</p><ReviewCitations citations={section.citations ?? [section.citation]}/></article>)}
+      {(snapshot.inventoryFiles ?? 0) > 20 && <p className="small-meta">Showing the inventory count only; source observations remain available through labelled search.</p>}
     </details>}
-    {proposal && <details><summary>Proposed evidence · {proposal.status} · not yet published</summary>
+    {proposal && <details><summary>Proposed documentation · {proposal.sections.length} topic{proposal.sections.length === 1 ? '' : 's'} · {proposal.status} · not published</summary>
       <p className="small-meta">This proposal is unverified. Check each source reference and uncertainty before deciding; citation presence does not prove a claim.</p>
-      {proposal.sections.map((section, index) => <article className="result-card" key={`${section.category}-${section.title}-${index}`}><h3 className="result-title">{section.title} <span className="small-meta">· {section.category}</span></h3><p className="result-text">{section.markdown}</p><ReviewCitations citations={section.citations}/></article>)}
+      {proposal.coverage && <CoverageSummary coverage={proposal.coverage} inventory={undefined} compact/>}
+      <div className="review-topic-tree">{buildTopicTree(proposalTopics).map(({ item, children }) => <ProposalTopic key={item.id} item={item} children={children} previous={item.previous}/>)}</div>
       {proposal.observations.map((observation) => <article className="result-card" key={observation.proposalId}><h3 className="result-title">Reconciliation note · {observation.proposalId}</h3><p className="result-text">{observation.explanation}</p><ReviewCitations citations={observation.citations}/></article>)}
       {proposal.uncertainties.map((uncertainty, index) => <p className="callout" key={`proposal-uncertainty-${index}`}><CircleHelp size={13}/><span>{uncertainty}</span></p>)}
     </details>}
     {!snapshot && !proposal && <p className="small-meta">No parseable evidence snapshot or proposal is available. Resolution is still explicit and requires your rationale.</p>}
   </div>;
+}
+
+function ProposalTopic({ item, children, previous }: { item: ProposedTopic; children: TopicNode<ProposedTopic>[]; previous?: StoredReviewProposal['sections'][number]['previous'] }) {
+  return <div className="proposal-topic"><details>
+    <summary><span>{sectionTitle(item)}</span><span className="doc-item-meta">{categoryLabels[item.category] ?? item.category} · {item.citations?.length ?? 0} citations</span></summary>
+    <article className="proposal-topic-body"><p className="result-text">{item.markdown}</p><ReviewCitations citations={item.citations}/>
+      {previous && <details open className="reconciliation-previous"><summary>Existing accepted version · accepting replaces this text and its citations</summary>
+        <p className="result-text">{previous.markdown}</p><ReviewCitations citations={previous.citations}/>
+        {previous.omittedSourcePaths.length > 0 && <p className="callout"><CircleHelp size={13}/><span>These prior source paths are not cited by the proposed replacement: {previous.omittedSourcePaths.join(', ')}.</span></p>}
+      </details>}
+    </article>
+    {children.length > 0 && <div className="proposal-topic-children">{children.map((child) => <ProposalTopic key={child.item.id} item={child.item} children={child.children} previous={child.item.previous}/>)}</div>}
+  </details></div>;
 }
 
 export function App() {
@@ -277,7 +359,7 @@ export function App() {
   };
   const openSearchItem = (item: SearchResult['matches'][number]) => {
     if (item.kind === 'project-section') { setSelectedSection(item.id); setView('knowledge'); }
-    else void showTask(item.taskId);
+    else if (item.kind === 'task-checkpoint') void showTask(item.taskId);
   };
 
   const renderOverview = () => project && knowledge && <>
@@ -292,19 +374,20 @@ export function App() {
         <div className="knowledge-summary space-top">
           <div className="summary-cell"><div className="summary-label">Primary branch</div><div className="summary-value">{knowledge.branch ?? 'Not configured'}</div></div>
           <div className="summary-cell"><div className="summary-label">Verified commit</div><div className="summary-value"><code>{shortCommit(knowledge.verifiedCommit)}</code></div></div>
-          <div className="summary-cell"><div className="summary-label">Document sections</div><div className="summary-value">{knowledge.sectionCount}</div></div>
+          <div className="summary-cell"><div className="summary-label">Accepted documents</div><div className="summary-value">{knowledge.sectionCount}</div></div>
           <div className="summary-cell"><div className="summary-label">Open review items</div><div className="summary-value">{project.knowledge.openReviewCount}</div></div>
         </div>
+        <CoverageSummary coverage={knowledge.coverage} inventory={knowledge.inventory} compact/>
         <hr className="section-divider"/>
-        <div className="panel-header"><h3>Browse by area</h3><button className="inline-link auto-width" type="button" onClick={() => setView('knowledge')}>All knowledge <ChevronRight size={13}/></button></div>
-        {knowledge.sections.length + knowledge.reviewedSections.length === 0 ? <p className="small-meta">No current documentation is available for this project yet.</p> : <div className="inline-list">
-          {categories.filter((category) => knowledge.sections.some((item) => item.category === category) || knowledge.reviewedSections.some((item) => item.category === category)).map((category) => <button className="inline-link" key={category} type="button" onClick={() => { const first = [...knowledge.sections, ...knowledge.reviewedSections].find((item) => item.category === category); if (first) { setSelectedSection(first.id); setView('knowledge'); } }}><span>{categoryLabels[category] ?? category}</span><span className="count">{[...knowledge.sections, ...knowledge.reviewedSections].filter((item) => item.category === category).length}</span></button>)}
+        <div className="panel-header"><h3>Documentation topics</h3><button className="inline-link auto-width" type="button" onClick={() => setView('knowledge')}>Browse all <ChevronRight size={13}/></button></div>
+        {knowledge.sections.length + knowledge.reviewedSections.length === 0 ? <p className="small-meta">No accepted project documents yet. Source inventory remains separate.</p> : <div className="inline-list">
+          {[...knowledge.sections, ...knowledge.reviewedSections].filter((item) => !item.parentId || ![...knowledge.sections, ...knowledge.reviewedSections].some((candidate) => candidate.id === item.parentId)).slice(0, 7).map((item) => <button className="inline-link" key={item.id} type="button" onClick={() => { setSelectedSection(item.id); setView('knowledge'); }}><span>{sectionTitle(item)}</span><span className="count">{categoryLabels[item.category] ?? item.category}</span></button>)}
         </div>}
       </section>
       <aside className="panel panel-pad">
         <div className="panel-header"><div className="panel-title"><Layers3 size={16}/><h2>In this project</h2></div></div>
         <div className="inline-list">
-          <button className="inline-link" type="button" onClick={() => setView('knowledge')}><span>Knowledge sections</span><span className="count">{knowledge.sections.length + knowledge.reviewedSections.length}</span></button>
+          <button className="inline-link" type="button" onClick={() => setView('knowledge')}><span>Accepted documents</span><span className="count">{knowledge.sections.length + knowledge.reviewedSections.length}</span></button>
           <button className="inline-link" type="button" onClick={() => setView('tasks')}><span>Tasks</span><span className="count">{taskPage?.total ?? tasks.length}</span></button>
           <button className="inline-link" type="button" onClick={() => setView('activity')}><span>Open review items</span><span className="count">{project.knowledge.openReviewCount}</span></button>
         </div>
@@ -318,14 +401,9 @@ export function App() {
 
   const renderKnowledge = () => <>
     <div className="heading-row"><div><div className="eyebrow">Current project knowledge</div><h1>Knowledge</h1><p className="subtitle">Browse saved technical documentation with its source and verification state.</p></div></div>
-    {!knowledge || knowledge.sections.length + knowledge.reviewedSections.length === 0 ? <section className="panel"><EmptyState title="No project documentation yet">Current-state documentation will appear after an explicit project refresh.</EmptyState></section> : <div className="doc-layout">
-      <nav className="panel doc-nav" aria-label="Knowledge sections">
-        {categories.map((category) => {
-          const items = [...knowledge.sections, ...knowledge.reviewedSections].filter((item) => item.category === category);
-          if (!items.length) return null;
-          return <div key={category}><div className="doc-category">{categoryLabels[category] ?? category}</div>{items.map((item) => <button className="doc-item" aria-current={selectedSection === item.id ? 'page' : undefined} key={item.id} type="button" onClick={() => chooseSection(item.id)}>{sectionTitle(item)}</button>)}</div>;
-        })}
-      </nav>
+    {knowledge && <CoverageSummary coverage={knowledge.coverage} inventory={knowledge.inventory}/>}
+    {!knowledge || knowledge.sections.length + knowledge.reviewedSections.length === 0 ? <section className="panel"><EmptyState title="No accepted project documentation">{knowledge?.inventory?.observations ? `The source inventory contains ${knowledge.inventory.observations} observations across ${knowledge.inventory.eligibleFiles} eligible files. Inventory supports change detection and citations; it is not published documentation.` : 'Accepted current-state documents will appear here after explicit review. Browser reads do not start a refresh.'}</EmptyState></section> : <div className="doc-layout">
+      <TopicNavigation items={[...knowledge.sections, ...knowledge.reviewedSections]} selectedId={selectedSection} onSelect={chooseSection}/>
       <article className="panel article">
         {!selectedSectionRecord ? <div className="loading">Select a section to read its saved content.</div> : <>
           <div className="article-title-row"><div><div className="eyebrow">{categoryLabels[selectedSectionRecord.category] ?? selectedSectionRecord.category}</div><h1>{sectionTitle(selectedSectionRecord)}</h1></div><span className={stateTone(selectedSectionRecord.verification)}>{humanState(selectedSectionRecord.verification ?? 'git-tree')}</span></div>
@@ -363,9 +441,9 @@ export function App() {
     </form>
     {searchResults && <><div className="task-meta space-top"><span>{searchResults.matches.length} result{searchResults.matches.length === 1 ? '' : 's'}</span><span className={stateTone(searchResults.freshness)}>{humanState(searchResults.freshness)}</span>{searchResults.truncated && <span className="badge amber">Results bounded</span>}</div>
       {searchResults.matches.length ? <div className="search-results">{searchResults.matches.map((item) => <article className="result-card" key={`${item.kind}-${item.id}`}>
-        <div className="result-top"><div><p className="eyebrow">{item.kind === 'project-section' ? `Project · ${categoryLabels[item.category] ?? item.category}` : `Task · ${item.taskId}`}</p><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2></div><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></div>
-        <p className="result-text">{item.kind === 'project-section' ? item.markdown.replace(/[#>*`_]/g, ' ').replace(/\s+/g, ' ').trim() : item.detailsExcerpt}</p>
-        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${source.blob}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span>{item.reviewEvidence && <ReviewAttribution evidence={item.reviewEvidence}/>}</> : <><span className="badge green">Saved checkpoint</span><span className="badge amber">Caller-reported, unverified</span><span className="small-meta">{formatDate(item.createdAt)} · coverage {item.coverage.status}{item.detailsTruncated ? ' · excerpt' : ''}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}
+        <div className="result-top"><div><p className="eyebrow">{item.kind === 'project-section' ? `Project · ${categoryLabels[item.category] ?? item.category}` : item.kind === 'source-observation' ? 'Source inventory · deterministic observation' : `Task · ${item.taskId}`}</p><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.kind === 'source-observation' ? item.path : item.summary}</h2></div><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></div>
+        <p className="result-text">{item.kind === 'project-section' || item.kind === 'source-observation' ? item.markdown.replace(/[#>*`_]/g, ' ').replace(/\s+/g, ' ').trim() : item.detailsExcerpt}</p>
+        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${source.blob}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span>{item.reviewEvidence && <ReviewAttribution evidence={item.reviewEvidence}/>}</> : item.kind === 'source-observation' ? <><Citation source={item.citation}/><span className="badge amber">Inventory observation · not accepted documentation</span></> : <><span className="badge green">Saved checkpoint</span><span className="badge amber">Caller-reported, unverified</span><span className="small-meta">{formatDate(item.createdAt)} · coverage {item.coverage.status}{item.detailsTruncated ? ' · excerpt' : ''}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}
           <button className="button secondary push-right" type="button" onClick={() => openSearchItem(item)}>Open <ChevronRight size={12}/></button>
         </div>
       </article>)}</div> : <section className="panel match-empty"><EmptyState title="No eligible matches">Try different words or choose a task to search its saved checkpoints.</EmptyState></section>}
@@ -444,14 +522,14 @@ export function App() {
     {chatResult && <section className="panel panel-pad chat-response" aria-live="polite"><div className="eyebrow">{chatResult.answer ? 'Generated from saved memory' : 'Saved-memory matches'}</div>
       {chatResult.answer ? <><div className="article-body"><Markdown>{chatResult.answer.answer}</Markdown></div>{chatResult.answer.uncertainty && <div className="callout"><CircleHelp size={13}/><span>{chatResult.answer.uncertainty}</span></div>}
         {chatResult.answer.citedRecordIds.length > 0 && <div className="search-results">{chatResult.matches.filter((item) => chatResult.answer?.citedRecordIds.includes(item.id)).map((item) => <article className="result-card" key={item.id}>
-          <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
-          <p className="result-text">{item.kind === 'project-section' ? item.markdown : item.detailsExcerpt}</p>
-          <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : <><span className="badge amber">Caller-reported · unverified</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`}>{citation.reference}</span>)}</>}</div>
+          <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.kind === 'source-observation' ? item.path : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
+          <p className="result-text">{item.kind === 'project-section' || item.kind === 'source-observation' ? item.markdown : item.detailsExcerpt}</p>
+          <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : item.kind === 'source-observation' ? <><Citation source={item.citation}/><span className="badge amber">Inventory observation · not accepted documentation</span></> : <><span className="badge amber">Caller-reported · unverified</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`}>{citation.reference}</span>)}</>}</div>
         </article>)}</div>}
       </> : <><p className="small-meta">{chatResult.message}</p>{chatResult.matches.length ? <div className="search-results">{chatResult.matches.map((item) => <article className="result-card" key={`${item.kind}-${item.id}`}>
-        <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
-        <p className="result-text">{item.kind === 'project-section' ? item.markdown : item.detailsExcerpt}</p>
-        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : <><span className="badge amber">Caller-reported · unverified</span><span className="small-meta">Coverage {item.coverage.status} · {humanState(item.freshness)}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}</div>
+        <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.kind === 'source-observation' ? item.path : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
+        <p className="result-text">{item.kind === 'project-section' || item.kind === 'source-observation' ? item.markdown : item.detailsExcerpt}</p>
+        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : item.kind === 'source-observation' ? <><Citation source={item.citation}/><span className="badge amber">Inventory observation · not accepted documentation</span></> : <><span className="badge amber">Caller-reported · unverified</span><span className="small-meta">Coverage {item.coverage.status} · {humanState(item.freshness)}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}</div>
       </article>)}</div> : <EmptyState title="No matching saved memories">Try another query or refresh project knowledge explicitly.</EmptyState>}</>}
     </section>}
   </>;

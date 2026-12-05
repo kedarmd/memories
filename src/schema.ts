@@ -133,11 +133,27 @@ export const knowledgeProjects = sqliteTable('knowledge_projects', {
 export const knowledgeSections = sqliteTable('knowledge_sections', {
   projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
   id: text('id').notNull(),
+  documentKey: text('document_key'),
+  title: text('title'),
+  parentId: text('parent_id'),
+  sourcePaths: text('source_paths'),
   category: text('category').notNull(),
   markdown: text('markdown').notNull(),
   citation: text('citation').notNull(),
   reviewEvidence: text('review_evidence'),
-}, (table) => [uniqueIndex('knowledge_section_scope').on(table.projectId, table.id)]);
+}, (table) => [
+  uniqueIndex('knowledge_section_scope').on(table.projectId, table.id),
+  uniqueIndex('knowledge_document_key_scope').on(table.projectId, table.documentKey),
+]);
+
+export const knowledgeInventory = sqliteTable('knowledge_inventory', {
+  projectId: text('project_id').notNull().references(() => knowledgeProjects.projectId, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  blob: text('blob').notNull(),
+  category: text('category').notNull(),
+  markdown: text('markdown').notNull(),
+  citation: text('citation').notNull(),
+}, (table) => [uniqueIndex('knowledge_inventory_scope').on(table.projectId, table.path)]);
 
 export const refreshJobs = sqliteTable('refresh_jobs', {
   id: text('id').primaryKey(),

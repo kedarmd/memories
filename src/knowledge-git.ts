@@ -7,7 +7,7 @@ import type { GitCitation, GitSnapshot, KnowledgeSection } from './knowledge-con
 const oidPattern = '(?:[a-f0-9]{40}|[a-f0-9]{64})';
 const oid = new RegExp(`^${oidPattern}$`, 'u');
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const maxSections = 240;
+const maxSections = 5_000;
 const maxSourceBytes = 1_500_000;
 const maxBlobBytes = 96_000;
 
@@ -281,10 +281,7 @@ export async function analyzeGit(root: string, commit: string, previous: GitSnap
     coverage = 'partial';
     notes.push('Supported paths exceeded inventory limits or included paths or object modes outside the regular-file scope.');
   }
-  if (chosen.some(({ blob }) => !sources.has(blob))) {
-    coverage = 'partial';
-    notes.push('Some supported source texts exceeded byte limits or were non-text.');
-  }
+  if (chosen.some(({ blob }) => !sources.has(blob))) notes.push('Some source observations were omitted because text exceeded local byte limits or was non-text; path inventory remains available.');
   if (sourceScope) {
     coverage = 'partial';
     notes.push('Analysis is limited to the explicitly selected source paths. It does not describe the whole repository.');

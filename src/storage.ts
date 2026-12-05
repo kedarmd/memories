@@ -346,6 +346,7 @@ export class MemoriesStore {
       lock.exec('BEGIN IMMEDIATE');
       locked = true;
       migrate(drizzle(this.#db, { schema }), { migrationsFolder });
+      this.knowledge.migrateLegacyRecords();
       lock.exec('COMMIT');
       locked = false;
     } catch (error) {

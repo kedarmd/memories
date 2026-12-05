@@ -113,6 +113,13 @@
       "when": 1796452532372,
       "tag": "0015_rare_black_panther",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796475136381,
+      "tag": "0016_soft_freak",
+      "breakpoints": true
     }
   ]
 }
