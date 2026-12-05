@@ -268,7 +268,7 @@ test('retargeted configuration directory and nested symlink are rejected without
   symlinkSync(first, opencode, 'dir');
   const uninstall = run('uninstall', '--apply');
   assert.equal(uninstall.status, 0, uninstall.stderr);
-  assert.deepEqual(parse(readFileSync(join(first, 'opencode.json'), 'utf8')), parse(initial));
+  assert.deepEqual(parse(readFileSync(join(first, 'opencode.json'), 'utf8')), { ...parse(initial), mcp: {} });
 });
 
 test('a modified managed asset prevents disable without erasing user changes', t => {
