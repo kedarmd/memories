@@ -3,10 +3,11 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { configurePrimary, configureRefreshProvider, requestRefresh, projectScope, refreshScope, inspectRefresh, knowledgeInspect, knowledgeSearch, resolveKnowledgeReview } from './knowledge-contracts.ts';
-import type { GitSnapshot, KnowledgeSection, RefreshProviderWork, RefreshProposal } from './knowledge-contracts.ts';
+import type { GitSnapshot, KnowledgeDocument, KnowledgeSection, RefreshProviderWork, RefreshProposal } from './knowledge-contracts.ts';
 import { analyzeGit, pinPrimary } from './knowledge-git.ts';
-import { validateRefreshProposal } from './knowledge-provider-input.ts';
+import { parseRefreshManifest, validateRefreshProposal } from './knowledge-provider-input.ts';
 import { searchKnowledge } from './knowledge-search.ts';
+import { deriveAnalysisGroups, nextAnalysisBatch, type AnalysisGroup } from './knowledge-topology.ts';
 
 type Settings = {
   branch: string;
@@ -62,6 +63,30 @@ export class KnowledgeStore {
   constructor(db: Database.Database, redact: (text: string) => string) {
     this.#db = db;
     this.#redact = redact;
+  }
+
+  migrateLegacyRecords(): void {
+    const rows = this.#db.prepare('SELECT project_id,id,category,markdown,citation,document_key,title,source_paths FROM knowledge_sections')
+      .all() as Array<{ project_id: string; id: string; category: string; markdown: string; citation: string; document_key: string | null; title: string | null; source_paths: string | null }>;
+    this.#db.transaction(() => {
+      for (const row of rows) {
+        let citation: KnowledgeSection['citation'] | undefined;
+        try { citation = JSON.parse(row.citation) as GitSnapshot['sections'][number]['citation']; }
+        catch { citation = undefined; }
+        const legacyInventoryId = citation?.path
+          ? `section_${createHash('sha256').update(citation.path).digest('hex').slice(0, 24)}` : '';
+        if (row.id === legacyInventoryId && /^#{3} .+\n/u.test(row.markdown) && citation) {
+          this.#db.prepare(`INSERT OR IGNORE INTO knowledge_inventory(project_id,path,blob,category,markdown,citation)
+            VALUES(?,?,?,?,?,?)`).run(row.project_id, citation.path, citation.blob, row.category, row.markdown, row.citation);
+          this.#db.prepare('DELETE FROM knowledge_sections WHERE project_id=? AND id=?').run(row.project_id, row.id);
+          continue;
+        }
+        const heading = /^#{1,6}\s+(.+)$/mu.exec(row.markdown)?.[1]?.trim() ?? row.id;
+        this.#db.prepare(`UPDATE knowledge_sections SET document_key=coalesce(document_key,id),
+          title=coalesce(title,?),source_paths=coalesce(source_paths,'[]') WHERE project_id=? AND id=?`)
+          .run(heading, row.project_id, row.id);
+      }
+    }).immediate();
   }
 
   #settings(projectId: string): Settings | undefined {
@@ -164,12 +189,12 @@ export class KnowledgeStore {
         AND source_scope IS ? AND provider_consent IS ? AND (status IN ('queued','running')
           OR (provider_proposal IS NOT NULL AND (
             (status='review-required' AND base_job IS ?)
-            OR (status='completed' AND commit_id IS ? AND (id IS ? OR EXISTS (
+            OR (status='completed' AND ?='local' AND commit_id IS ? AND (id IS ? OR EXISTS (
               SELECT 1 FROM knowledge_sections AS k WHERE k.project_id=refresh_jobs.project_id
                 AND json_extract(k.review_evidence,'$.jobId')=refresh_jobs.id
             )))
           )))
-        ORDER BY created_at DESC LIMIT 1`).get(projectId, current.revision, commit, paths ? JSON.stringify(paths) : null, consent, current.verified_job, current.verified_commit, current.verified_job) as {id: string} | undefined;
+        ORDER BY created_at DESC LIMIT 1`).get(projectId, current.revision, commit, paths ? JSON.stringify(paths) : null, consent, current.verified_job, mode, current.verified_commit, current.verified_job) as {id: string} | undefined;
       if (pending) return this.inspectJob({ projectId, jobId: pending.id });
       this.#checkQueue();
       const jobId = `refresh_${randomUUID()}`;
@@ -194,8 +219,30 @@ export class KnowledgeStore {
     const job = this.#job(projectId, jobId);
     if (!job) return null;
     const { snapshot } = job;
-    const { sections, ...evidence } = snapshot ? JSON.parse(snapshot) as GitSnapshot : { sections: [] };
+    const parsedSnapshot = snapshot ? JSON.parse(snapshot) as GitSnapshot : null;
+    const { sections, ...evidence } = parsedSnapshot ?? { sections: [] };
     const providerProposal = job.provider_proposal ? JSON.parse(job.provider_proposal) as RefreshProposal : null;
+    if (providerProposal) {
+      const attempt = this.#db.prepare('SELECT manifest,input_bytes FROM refresh_attempts WHERE job_id=? ORDER BY ordinal DESC LIMIT 1')
+        .get(jobId) as { manifest: string | null; input_bytes: number | null } | undefined;
+      let manifest: ReturnType<typeof parseRefreshManifest> | null = null;
+      try { manifest = attempt?.manifest ? parseRefreshManifest(JSON.parse(attempt.manifest) as unknown) : null; } catch { manifest = null; }
+      const evidencePaths = new Set(providerProposal.sections.flatMap(({ citations }) => citations.map(({ path }) => path)));
+      const inventoryFiles = manifest?.coverage?.inventoryFiles ?? 0;
+      const inputOmissions = manifest?.omissions ?? ['Authorized provider-input manifest is unavailable.'];
+      Object.assign(providerProposal, { coverage: {
+        inventory: { status: parsedSnapshot?.coverage ?? 'unknown',
+          eligibleFiles: inventoryFiles, totalFiles: inventoryFiles, omissions: parsedSnapshot?.notes ?? [] },
+        providerInput: { status: !manifest ? 'none' : inputOmissions.length || (manifest.coverage?.suppliedFiles ?? 0) < inventoryFiles ? 'partial' : 'complete',
+          sourceFiles: manifest?.coverage?.suppliedFiles ?? manifest?.sources.length ?? 0,
+          inputBytes: attempt?.input_bytes ?? manifest?.inputBytes ?? 0, omissions: inputOmissions },
+        documentation: { status: !providerProposal.sections.length ? 'none' : evidencePaths.size < Math.max(1, inventoryFiles) ? 'partial' : 'complete',
+          acceptedDocuments: this.#documents(projectId).length, citedFiles: evidencePaths.size, totalEligibleFiles: inventoryFiles },
+        verification: { status: 'partial', sourceValidatedDocuments: providerProposal.sections.length,
+          humanAcceptedDocuments: this.#documents(projectId).filter(({ verification }) => verification === 'human-review').length,
+          proposedDocuments: providerProposal.sections.length },
+      } });
+    }
     const { count: changeCount } = this.#db.prepare('SELECT count(*) AS count FROM knowledge_changes WHERE job_id=?')
       .get(jobId) as {count: number};
     return {
@@ -257,6 +304,41 @@ export class KnowledgeStore {
     }).immediate();
   }
 
+  #processedProviderPaths(projectId: string, commit: string): Set<string> {
+    const rows = this.#db.prepare(`SELECT a.manifest FROM refresh_jobs j
+      JOIN refresh_attempts a ON a.job_id=j.id AND a.ordinal=j.attempts
+      JOIN knowledge_reviews r ON r.id=j.id
+      WHERE j.project_id=? AND j.commit_id=? AND j.provider_consent IS NOT NULL
+        AND j.source_scope IS NULL
+        AND j.provider_proposal IS NOT NULL AND j.status='completed' AND r.resolution='accept'
+        AND a.manifest IS NOT NULL`).all(projectId, commit) as Array<{ manifest: string }>;
+    const result = new Set<string>();
+    for (const row of rows) {
+      try {
+        const manifest = JSON.parse(row.manifest) as { sources?: Array<{ path?: string }> };
+        for (const source of manifest.sources ?? []) if (source.path) result.add(source.path);
+      } catch { /* Malformed legacy manifests do not count as covered input. */ }
+    }
+    return result;
+  }
+
+  #providerGroups(
+    projectId: string,
+    commit: string,
+    snapshot: GitSnapshot,
+    previous: GitSnapshot | null,
+    explicitScope: string[] | null,
+  ): AnalysisGroup[] {
+    let candidatePaths = snapshot.sections.map(({ citation }) => citation.path);
+    if (!explicitScope && snapshot.mode === 'incremental' && previous) {
+      const prior = new Map(previous.sections.map(({ citation }) => [citation.path, citation.blob]));
+      candidatePaths = snapshot.sections.filter(({ citation }) => prior.get(citation.path) !== citation.blob).map(({ citation }) => citation.path);
+    }
+    const groups = deriveAnalysisGroups(candidatePaths);
+    const processed = explicitScope ? new Set<string>() : this.#processedProviderPaths(projectId, commit);
+    return nextAnalysisBatch(groups, processed, 4, 16);
+  }
+
   async runNext(): Promise<boolean | RefreshRunner> {
     const job = this.#db.transaction(() => {
       const next = this.#db.prepare("SELECT * FROM refresh_jobs WHERE status='queued' ORDER BY created_at,rowid LIMIT 1").get() as Job | undefined;
@@ -276,7 +358,7 @@ export class KnowledgeStore {
       const accepted = settings.verified_job ? this.#job(job.project_id, settings.verified_job) : undefined;
       const acceptedNotes = accepted?.snapshot ? (JSON.parse(accepted.snapshot) as GitSnapshot).notes : [];
       const previous: GitSnapshot | null = settings.verified_commit && settings.verified_branch === job.branch
-        ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: acceptedNotes, sections: this.#sections(job.project_id) }
+        ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: acceptedNotes, sections: this.#inventory(job.project_id) }
         : null;
       const sourceScope = job.source_scope ? JSON.parse(job.source_scope) as string[] : undefined;
       const snapshot = await analyzeGit(settings.git_root, job.commit_id, previous, sourceScope);
@@ -288,13 +370,17 @@ export class KnowledgeStore {
           : snapshot.mode === 'fallback' || settings.verified_commit && settings.verified_branch !== job.branch
             ? 'Previous evidence could not be carried forward by ancestry on the configured branch.'
             : this.#decisionReview(job.project_id, previous, snapshot);
-        if (job.provider_consent && ref === job.commit_id && (snapshot.coverage === 'complete' || Boolean(sourceScope))) {
+        if (job.provider_consent && ref === job.commit_id) {
           if (this.#provider(job.project_id)?.version !== job.provider_consent) throw new Error('Repository-source consent changed');
-          const priorBlobs = new Map(previous?.sections.map(({ citation }) => [citation.path, citation.blob]));
-          if (!snapshot.sections.some(({ citation }) => snapshot.mode !== 'incremental' || priorBlobs.get(citation.path) !== citation.blob)) {
-            const noEvidence = 'No eligible source sections are available for provider refresh.';
-            this.#markReview(job, noEvidence, snapshot);
-            this.#finishAttempt(job, 'review-required', noEvidence);
+          const groups = this.#providerGroups(job.project_id, job.commit_id!, snapshot, previous, sourceScope ?? null);
+          if (!groups.length) {
+            const noEvidence = snapshot.sections.length
+              ? 'No additional pinned source paths remain for provider analysis at this commit. Inventory and prior proposals are preserved.'
+              : 'No eligible source sections are available for provider refresh.';
+            if (snapshot.coverage === 'complete' && !reason) this.#publish(job, snapshot, 'Complete pinned Git inventory; no additional provider input remained');
+            else this.#db.prepare("UPDATE refresh_jobs SET status='completed',snapshot=?,error=? WHERE id=?")
+              .run(JSON.stringify({ ...snapshot, sections: [] }), noEvidence, job.id);
+            this.#finishAttempt(job, 'completed', noEvidence);
             return true;
           }
           const attemptId = `refresh_at_${randomUUID()}`;
@@ -365,25 +451,25 @@ export class KnowledgeStore {
 
   providerWork(projectId: string, jobId: string, attemptId: string): RefreshProviderWork {
     const { job, consent, settings, commit, snapshot, grant } = this.#providerState(projectId, jobId, attemptId);
-    const previous = new Map(this.#sections(projectId).map(({ citation }) => [citation.path, citation.blob]));
-    const requestedPaths = job.source_scope ? new Set(JSON.parse(job.source_scope) as string[]) : null;
-    const selected = snapshot.sections.filter(({ citation }) =>
-      (!requestedPaths || requestedPaths.has(citation.path)) &&
-      (snapshot.mode !== 'incremental' || previous.get(citation.path) !== citation.blob));
-    const selectedPaths = new Set(selected.map(({ citation }) => citation.path));
+    const previousSections = this.#inventory(projectId);
+    const previousSnapshot: GitSnapshot | null = settings.verified_commit
+      ? { base: null, commit: settings.verified_commit, mode: 'initial', coverage: 'complete', notes: [], sections: previousSections }
+      : null;
+    const explicitScope = job.source_scope ? JSON.parse(job.source_scope) as string[] : null;
+    const analysisGroups = this.#providerGroups(projectId, commit, snapshot, previousSnapshot, explicitScope);
+    const selectedPaths = new Set(analysisGroups.flatMap(({ paths }) => paths));
+    const selected = snapshot.sections.filter(({ citation }) => selectedPaths.has(citation.path));
+    if (!selected.length) throw new Error('No additional bounded source group remains for this provider refresh');
     const decisions = grant.categories.includes('historical-decision-proposals')
       ? this.#providerDecisions(projectId, selectedPaths) : [];
-    const prioritizedPaths = new Set(decisions.flatMap(({ paths: decisionPaths }) => decisionPaths));
-    // Spread the bounded sample across document categories before taking a second file from each.
-    const nextCategoryPosition = new Map<string, number>();
-    const paths = selected.map(({ category, citation }) => {
-      const position = nextCategoryPosition.get(category) ?? 0;
-      nextCategoryPosition.set(category, position + 1);
-      return { citation, position };
-    }).sort((a, b) => Number(prioritizedPaths.has(b.citation.path)) - Number(prioritizedPaths.has(a.citation.path)) ||
-      a.position - b.position).map(({ citation }) => citation);
+    const existingDocuments = this.#documents(projectId).map(({ documentKey, parentId, title, category, markdown, citation, sourcePaths, citations }) => ({
+      documentKey, parentId, title, category, markdown, sourcePaths,
+      revisionHash: createHash('sha256').update(JSON.stringify([documentKey, parentId, title, category, markdown, citation, sourcePaths, citations ?? null])).digest('hex'),
+    }));
     return { projectId, jobId, attemptId, commit, root: settings.git_root, model: consent.model,
-      consentVersion: consent.version, paths, decisions };
+      consentVersion: consent.version, paths: selected.map(({ citation }) => citation), analysisGroups,
+      inventoryFileCount: snapshot.sections.length, analysisGroupCount: deriveAnalysisGroups(snapshot.sections.map(({ citation }) => citation.path)).length,
+      decisions, existingDocuments };
   }
 
   #providerDecisions(projectId: string, paths: Set<string>): RefreshProviderWork['decisions'] {
@@ -422,7 +508,19 @@ export class KnowledgeStore {
     this.#db.transaction(() => {
       const { job, attempt, consent, commit } = this.#providerState(work.projectId, work.jobId, work.attemptId);
       if (consent.version !== work.consentVersion || !attempt.manifest || work.commit !== commit) throw new Error('Provider attempt is stale');
-      const proposal = validateRefreshProposal(raw, JSON.parse(attempt.manifest) as unknown, this.#redact);
+      const manifest = parseRefreshManifest(JSON.parse(attempt.manifest) as unknown);
+      const currentDocuments = this.#documents(work.projectId);
+      const proposal = validateRefreshProposal(raw, manifest, this.#redact, currentDocuments.map(({ documentKey, parentId }) => ({ documentKey, parentId })));
+      const indexed = new Map((manifest.existingDocuments ?? []).map(({ documentKey, revisionHash }) => [documentKey, revisionHash]));
+      const currentByKey = new Map(currentDocuments.map((document) => [document.documentKey, document]));
+      for (const section of proposal.sections) {
+        if (currentByKey.has(section.documentKey!) && !indexed.has(section.documentKey!)) {
+          throw new Error('Refresh proposal attempted to update a document outside its bounded review index');
+        }
+        if (section.parentKey && currentByKey.has(section.parentKey) && !indexed.has(section.parentKey)) {
+          throw new Error('Refresh proposal refers to a parent outside its bounded review index');
+        }
+      }
       this.#db.prepare('UPDATE refresh_jobs SET provider_proposal=? WHERE id=?').run(JSON.stringify(proposal), job.id);
       this.#db.prepare('UPDATE refresh_attempts SET input_bytes=?,output_bytes=? WHERE runner_id=?')
         .run(inputBytes, outputBytes, work.attemptId);
@@ -433,12 +531,23 @@ export class KnowledgeStore {
     }).immediate();
   }
 
-  failProvider(jobId: string, attemptId: string, _message: string, uncertain = false) {
+  failProvider(jobId: string, attemptId: string, message: string, uncertain = false) {
     this.#db.transaction(() => {
       const job = this.#db.prepare(`SELECT j.* FROM refresh_jobs j JOIN refresh_attempts a ON a.job_id=j.id AND a.ordinal=j.attempts
         WHERE j.id=? AND j.status='running' AND a.runner_id=? AND a.status='running'`).get(jobId, attemptId) as Job | undefined;
       if (!job) return;
-      const reason = uncertain ? 'Provider outcome was uncertain or invalid. Inspect the attempt before retrying explicitly.'
+      const fixedMessages = new Set([
+        'Provider refresh stopped without a valid proposal. Inspect the attempt before retry.',
+        'Provider refresh could not prepare or authorize its bounded evidence.',
+        'Core is shutting down',
+        'Could not establish executor runner identity before provider invocation',
+        'Could not persist executor ownership before provider invocation',
+        'Executor runner exited before recording an outcome',
+        'Core stopped before the provider outcome was confirmed. Inspect and retry explicitly.',
+      ]);
+      const safeMessage = fixedMessages.has(message) || /^Provider refresh stopped: (?:Codex executor exited unsuccessfully \(\d+\)|Codex executor timed out|Codex executor event stream exceeded its byte limit|Codex returned malformed structured output|Refresh output cites evidence outside the supplied pinned Git ranges|Refresh output cites an out-of-scope historical proposal or source|Refresh output contains duplicate document keys|Refresh output refers to an unknown parent document key|Refresh output contains a cyclic document hierarchy)\. Inspect the attempt before retry\.$/u.test(message)
+        ? message : null;
+      const reason = uncertain ? safeMessage ?? 'Provider outcome was uncertain or invalid. Inspect the attempt before retrying explicitly.'
         : 'Provider refresh stopped before invocation. Check the configured model, evidence bounds and executor sandbox before retrying.';
       this.#finishAttempt(job, uncertain ? 'review-required' : 'failed', reason);
       if (uncertain) this.#markReview(job, reason);
@@ -488,10 +597,31 @@ export class KnowledgeStore {
     }
   }
 
-  #sections(projectId: string): KnowledgeSection[] {
-    const rows = this.#db.prepare('SELECT id,category,markdown,citation FROM knowledge_sections WHERE project_id=? AND review_evidence IS NULL ORDER BY category,id')
-      .all(projectId) as Array<Omit<KnowledgeSection, 'citation' | 'verification'> & {citation: string}>;
-    return rows.map(({ citation, ...section }) => ({ ...section, citation: JSON.parse(citation) as KnowledgeSection['citation'], verification: 'git-tree' }));
+  #inventory(projectId: string): KnowledgeSection[] {
+    const rows = this.#db.prepare('SELECT path,category,markdown,citation FROM knowledge_inventory WHERE project_id=? ORDER BY path')
+      .all(projectId) as Array<{ path: string; category: KnowledgeSection['category']; markdown: string; citation: string }>;
+    return rows.map(({ citation, ...section }) => ({ ...section, id: `section_${createHash('sha256').update(section.path).digest('hex').slice(0, 24)}`,
+      citation: JSON.parse(citation) as KnowledgeSection['citation'], verification: 'git-tree' }));
+  }
+
+  #documents(projectId: string): KnowledgeDocument[] {
+    const rows = this.#db.prepare(`SELECT id,document_key,title,parent_id,source_paths,category,markdown,citation,review_evidence
+      FROM knowledge_sections WHERE project_id=? ORDER BY coalesce(parent_id,''),category,title,id`)
+      .all(projectId) as Array<{ id: string; document_key: string | null; title: string | null; parent_id: string | null; source_paths: string | null;
+        category: KnowledgeDocument['category']; markdown: string; citation: string; review_evidence: string | null }>;
+    return rows.map((row) => {
+      const citation = JSON.parse(row.citation) as KnowledgeDocument['citation'];
+      const review = row.review_evidence ? JSON.parse(row.review_evidence) as { citations?: KnowledgeDocument['citations'] } : null;
+      let sourcePaths: string[] = [];
+      try { sourcePaths = row.source_paths ? JSON.parse(row.source_paths) as string[] : []; } catch { sourcePaths = []; }
+      return {
+        id: row.id, documentKey: row.document_key ?? row.id, parentId: row.parent_id,
+        title: row.title ?? /^#{1,6}\s+(.+)$/mu.exec(row.markdown)?.[1]?.trim() ?? row.id,
+        category: row.category, markdown: row.markdown, citation,
+        ...(review?.citations ? { citations: review.citations } : {}), sourcePaths,
+        verification: review ? 'human-review' : 'unknown',
+      };
+    });
   }
 
   #storedRefreshJobs(projectId: string, limit = 20): { jobs: StoredRefreshActivity[]; total: number } {
@@ -521,19 +651,51 @@ export class KnowledgeStore {
     };
   }
 
+  #coverage(projectId: string) {
+    const inventoryFiles = Number((this.#db.prepare('SELECT count(*) AS count FROM knowledge_inventory WHERE project_id=?').get(projectId) as { count: number }).count);
+    const documents = this.#documents(projectId);
+    const latest = this.#db.prepare(`SELECT j.snapshot,j.provider_consent,a.manifest,a.input_bytes FROM refresh_jobs j
+      LEFT JOIN refresh_attempts a ON a.job_id=j.id AND a.ordinal=j.attempts
+      WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1`).get(projectId) as {
+        snapshot: string | null; provider_consent: string | null; manifest: string | null; input_bytes: number | null;
+      } | undefined;
+    const snapshot = latest?.snapshot ? JSON.parse(latest.snapshot) as GitSnapshot : null;
+    const manifest = latest?.manifest ? (() => { try { return parseRefreshManifest(JSON.parse(latest.manifest!) as unknown); } catch { return null; } })() : null;
+    const inventoryStatus = snapshot?.coverage ?? (inventoryFiles ? 'unknown' : 'unknown');
+    const suppliedFiles = manifest?.sources.length ?? 0;
+    const totalFiles = manifest?.coverage?.inventoryFiles ?? snapshot?.sections?.length ?? inventoryFiles;
+    const omissions = manifest?.omissions ?? snapshot?.notes ?? [];
+    const citedFiles = new Set(documents.flatMap(({ sourcePaths }) => sourcePaths)).size;
+    const proposal = this.#db.prepare(`SELECT provider_proposal FROM refresh_jobs WHERE project_id=? AND provider_proposal IS NOT NULL
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(projectId) as { provider_proposal: string } | undefined;
+    const proposedDocuments = proposal ? (JSON.parse(proposal.provider_proposal) as RefreshProposal).sections.length : 0;
+    return {
+      inventory: { status: inventoryStatus, eligibleFiles: inventoryFiles, totalFiles, observations: inventoryFiles, omissions: snapshot?.notes ?? [] },
+      providerInput: { status: !latest?.provider_consent ? 'none' : omissions.length || suppliedFiles < totalFiles ? 'partial' : 'complete',
+        sourceFiles: suppliedFiles, inputBytes: latest?.input_bytes ?? manifest?.inputBytes ?? 0, omissions },
+      documentation: { status: !documents.length ? 'none' : citedFiles < Math.max(1, totalFiles) ? 'partial' : 'complete',
+        acceptedDocuments: documents.length, citedFiles, totalEligibleFiles: totalFiles },
+      verification: { status: !documents.length && !proposedDocuments ? 'none' : proposedDocuments ? 'partial' : 'complete',
+        sourceValidatedDocuments: documents.filter(({ citations }) => Boolean(citations?.length)).length,
+        humanAcceptedDocuments: documents.filter(({ verification }) => verification === 'human-review').length,
+        proposedDocuments },
+    };
+  }
+
   #publish(job: Job, snapshot: GitSnapshot, rationale: string) {
     if (snapshot.coverage !== 'complete' || snapshot.commit !== job.commit_id) throw new Error('Invalid refresh evidence for publication');
     if (snapshot.mode !== 'unchanged') {
       const next = new Map(snapshot.sections.map((section) => [section.id, section]));
       const change = this.#db.prepare('INSERT INTO knowledge_changes(job_id,section_id,previous_citation,next_citation,rationale) VALUES(?,?,?,?,?)');
-      for (const old of this.#sections(job.project_id)) {
+      for (const old of this.#inventory(job.project_id)) {
         const replacement = next.get(old.id);
         if (replacement?.citation.blob === old.citation.blob && replacement.markdown === old.markdown) continue;
         change.run(job.id, old.id, JSON.stringify(old.citation), replacement ? JSON.stringify(replacement.citation) : null, rationale);
       }
-      this.#db.prepare('DELETE FROM knowledge_sections WHERE project_id=? AND review_evidence IS NULL').run(job.project_id);
-      const insert = this.#db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation) VALUES(?,?,?,?,?)');
-      for (const section of snapshot.sections) insert.run(job.project_id, section.id, section.category, section.markdown, JSON.stringify(section.citation));
+      this.#db.prepare('DELETE FROM knowledge_inventory WHERE project_id=?').run(job.project_id);
+      const insert = this.#db.prepare('INSERT INTO knowledge_inventory(project_id,path,blob,category,markdown,citation) VALUES(?,?,?,?,?,?)');
+      for (const section of snapshot.sections) insert.run(job.project_id, section.citation.path, section.citation.blob, section.category, section.markdown, JSON.stringify(section.citation));
+      this.#advanceUnchangedDocumentCitations(job.project_id, snapshot);
     }
     if (snapshot.mode !== 'unchanged' || job.provider_proposal) {
       this.#db.prepare('UPDATE knowledge_projects SET verified_branch=?,verified_commit=?,verified_job=? WHERE project_id=?')
@@ -543,31 +705,36 @@ export class KnowledgeStore {
       .run(JSON.stringify({ ...snapshot, sections: [] }), job.id);
   }
 
+  #advanceUnchangedDocumentCitations(projectId: string, snapshot: GitSnapshot) {
+    const current = new Map(snapshot.sections.map(({ citation }) => [citation.path, citation.blob]));
+    const rows = this.#db.prepare(`SELECT id,citation,review_evidence FROM knowledge_sections
+      WHERE project_id=? AND review_evidence IS NOT NULL`).all(projectId) as Array<{ id: string; citation: string; review_evidence: string }>;
+    for (const row of rows) {
+      const evidence = JSON.parse(row.review_evidence) as { citations?: Array<KnowledgeDocument['citation'] & { startLine: number; endLine: number }> };
+      if (!evidence.citations?.length || !evidence.citations.every(({ path, blob }) => current.get(path) === blob)) continue;
+      const citations = evidence.citations.map((citation) => ({ ...citation, commit: snapshot.commit }));
+      this.#db.prepare('UPDATE knowledge_sections SET citation=?,review_evidence=? WHERE project_id=? AND id=?')
+        .run(JSON.stringify(citations[0]), JSON.stringify({ ...evidence, citations }), projectId, row.id);
+    }
+  }
+
   #publishReviewedSections(job: Job, proposal: RefreshProposal, reviewer: string, rationale: string) {
-    const previous = this.#db.prepare('SELECT id,citation FROM knowledge_sections WHERE project_id=? AND review_evidence IS NOT NULL')
-      .all(job.project_id) as Array<{ id: string; citation: string }>;
-    const replacement = new Map(proposal.sections.map((section) => {
-      const id = `reviewed_${createHash('sha256').update(JSON.stringify([section.category, section.title.toLowerCase()])).digest('hex').slice(0, 24)}`;
-      const citations = section.citations.map((citation) => ({ ...citation, commit: job.commit_id }));
-      return [id, { section, citations }] as const;
-    }));
-    if (replacement.size !== proposal.sections.length) throw new Error('Reviewed section titles must be unique within their category');
+    const existing = new Map((this.#db.prepare('SELECT id,citation FROM knowledge_sections WHERE project_id=?')
+      .all(job.project_id) as Array<{ id: string; citation: string }>).map((row) => [row.id, row]));
     const change = this.#db.prepare('INSERT INTO knowledge_changes(job_id,section_id,previous_citation,next_citation,rationale) VALUES(?,?,?,?,?)');
-    for (const old of previous) {
-      const next = replacement.get(old.id);
-      if (next) change.run(job.id, old.id, old.citation, JSON.stringify(next.citations[0]), rationale);
+    const insert = this.#db.prepare(`INSERT INTO knowledge_sections(project_id,id,document_key,title,parent_id,source_paths,category,markdown,citation,review_evidence)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,id) DO UPDATE SET document_key=excluded.document_key,title=excluded.title,
+      parent_id=excluded.parent_id,source_paths=excluded.source_paths,category=excluded.category,markdown=excluded.markdown,
+      citation=excluded.citation,review_evidence=excluded.review_evidence`);
+    for (const section of proposal.sections) {
+      const key = section.documentKey ?? `topic-${createHash('sha256').update(JSON.stringify([section.category, section.title.toLowerCase()])).digest('hex').slice(0, 16)}`;
+      const citations = section.citations.map((citation) => ({ ...citation, commit: job.commit_id! }));
+      const old = existing.get(key);
+      if (old) change.run(job.id, key, old.citation, JSON.stringify(citations[0]), rationale);
+      insert.run(job.project_id, key, key, section.title, section.parentKey ?? null,
+        JSON.stringify([...new Set(citations.map(({ path }) => path))]), section.category, `### ${section.title}\n\n${section.markdown}`,
+        JSON.stringify(citations[0]), JSON.stringify({ method: 'human-review', reviewer, rationale, jobId: job.id, citations }));
     }
-    const deleteSection = this.#db.prepare('DELETE FROM knowledge_sections WHERE project_id=? AND id=? AND review_evidence IS NOT NULL');
-    const insert = this.#db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation,review_evidence) VALUES(?,?,?,?,?,?)');
-    for (const [id, { section, citations }] of replacement) {
-      deleteSection.run(job.project_id, id);
-      insert.run(job.project_id, id, section.category, `### ${section.title}\n\n${section.markdown}`, JSON.stringify(citations[0]),
-        JSON.stringify({ method: 'human-review', reviewer, rationale, jobId: job.id, citations }));
-    }
-    this.#db.prepare(`DELETE FROM knowledge_sections WHERE rowid IN (
-      SELECT rowid FROM knowledge_sections WHERE project_id=? AND review_evidence IS NOT NULL
-        AND json_extract(citation,'$.commit') <> ? ORDER BY rowid DESC LIMIT -1 OFFSET 48
-    )`).run(job.project_id, job.commit_id);
   }
 
   async resolve(raw: unknown, cancelled: () => boolean) {
@@ -592,6 +759,24 @@ export class KnowledgeStore {
         if (job.provider_consent && (!job.provider_proposal || !reviewer)) {
           throw new Error('Provider acceptance requires a validated proposal and an identified reviewer');
         }
+        if (job.provider_consent && job.provider_proposal) {
+          const attempt = this.#db.prepare('SELECT manifest FROM refresh_attempts WHERE job_id=? AND manifest IS NOT NULL ORDER BY ordinal DESC LIMIT 1')
+            .get(job.id) as { manifest: string } | undefined;
+          if (!attempt) throw new Error('Provider review evidence is missing its authorized input manifest');
+          const manifest = parseRefreshManifest(JSON.parse(attempt.manifest) as unknown);
+          const indexed = new Map((manifest.existingDocuments ?? []).map(({ documentKey, revisionHash }) => [documentKey, revisionHash]));
+          const current = new Map(this.#documents(projectId).map((document) => [document.documentKey, document]));
+          for (const [key, expected] of indexed) {
+            const document = current.get(key);
+            const actual = document ? createHash('sha256').update(JSON.stringify([document.documentKey, document.parentId, document.title, document.category, document.markdown, document.citation, document.sourcePaths, document.citations ?? null])).digest('hex') : null;
+            if (actual !== expected) throw new Error('Accepted documentation changed while this proposal was pending. Request a fresh refresh before accepting.');
+          }
+          const proposal = JSON.parse(job.provider_proposal) as RefreshProposal;
+          for (const section of proposal.sections) {
+            const document = current.get(section.documentKey!);
+            if (document && !indexed.has(section.documentKey!)) throw new Error('This proposal would overwrite a document that was not included in its review base. Request a fresh refresh.');
+          }
+        }
         this.#assertCurrent(job, 'review-required');
         const snapshot = JSON.parse(job.snapshot ?? 'null') as GitSnapshot;
         if (snapshot.coverage === 'complete') this.#publish(job, snapshot, `Explicit review: ${rationale}`);
@@ -615,7 +800,8 @@ export class KnowledgeStore {
     if (!settings) return null;
     const head = await pinPrimary(settings.git_root, settings.branch).catch(() => null);
     const current = this.#settings(projectId);
-    const sections = this.#sections(projectId);
+    const allDocuments = this.#documents(projectId);
+    const sections = allDocuments.filter(({ verification }) => verification !== 'human-review');
     const reviewed = this.#db.prepare(`SELECT id,category,markdown,citation,review_evidence AS reviewEvidence
       FROM knowledge_sections WHERE project_id=? AND review_evidence IS NOT NULL ORDER BY category,id`)
       .all(projectId) as Array<{id: string; category: KnowledgeSection['category']; markdown: string; citation: string; reviewEvidence: string}>;
@@ -634,11 +820,13 @@ export class KnowledgeStore {
         id, sectionCount: sections.filter(({ category }) => category === id).length,
       })),
       section: sectionId ? [...sections, ...reviewedSections].find((section) => section.id === sectionId) ?? null : null,
-      reviewedSections: reviewedSections.map(({ id, category, citation, freshness }) => ({ id, category, citation, freshness })),
-      sections: sections.map(({ id, category, citation }) => ({ id, category, citation })),
+      reviewedSections: reviewedSections.map(({ id, category, citation, freshness }) => ({ id, category, citation, freshness,
+        documentKey: allDocuments.find((document) => document.id === id)?.documentKey, parentId: allDocuments.find((document) => document.id === id)?.parentId,
+        title: allDocuments.find((document) => document.id === id)?.title })),
+      sections: sections.map(({ id, title, documentKey, parentId, category, citation }) => ({ id, title, documentKey, parentId, category, citation })),
       jobs: this.#db.prepare('SELECT id,status,commit_id,error FROM refresh_jobs WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20').all(projectId),
       reviews: this.#db.prepare(`SELECT r.id,r.reason,r.resolution,r.rationale,r.reviewer,r.resolved_at AS resolvedAt,
-        j.status,j.commit_id AS commitId,j.snapshot,j.provider_proposal AS providerProposal
+        j.status,j.commit_id AS commitId,json_set(json_remove(j.snapshot,'$.sections'),'$.inventoryFiles',json_array_length(j.snapshot,'$.sections')) AS snapshot,j.provider_proposal AS providerProposal
         FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
         WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 20`).all(projectId),
     };
@@ -649,7 +837,8 @@ export class KnowledgeStore {
     if (!this.#db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new Error('Unknown project');
     const settings = this.#settings(projectId);
     const branchChanged = Boolean(settings?.verified_commit && settings.branch !== settings.verified_branch);
-    const sections = this.#sections(projectId).map((section) => ({ ...section,
+    const allDocuments = this.#documents(projectId);
+    const sections = allDocuments.filter(({ verification }) => verification !== 'human-review').map((section) => ({ ...section,
       title: /^#{1,6}\s+(.+)$/mu.exec(section.markdown)?.[1]?.trim() ?? section.id,
       freshness: branchChanged ? 'primary-branch-changed'
         : settings?.verified_commit && section.citation.commit === settings.verified_commit ? 'primary-ref-unchecked' : 'citation-commit-mismatch',
@@ -661,7 +850,9 @@ export class KnowledgeStore {
       const citation = JSON.parse(row.citation) as KnowledgeSection['citation'];
       const reviewEvidence = JSON.parse(row.reviewEvidence) as { method: 'human-review'; reviewer: string; rationale: string; jobId: string;
         citations: Array<{path: string; blob: string; commit: string; startLine: number; endLine: number}> };
-      return { ...row, title: /^#{1,6}\s+(.+)$/mu.exec(row.markdown)?.[1]?.trim() ?? row.id,
+      const document = allDocuments.find((entry) => entry.id === row.id);
+      return { ...row, documentKey: document?.documentKey, parentId: document?.parentId,
+        title: document?.title ?? /^#{1,6}\s+(.+)$/mu.exec(row.markdown)?.[1]?.trim() ?? row.id,
         citation, citations: reviewEvidence.citations, reviewEvidence, verification: 'human-review',
         freshness: branchChanged ? 'primary-branch-changed'
           : settings?.verified_commit && citation.commit === settings.verified_commit ? 'primary-ref-unchecked' : 'citation-commit-mismatch' };
@@ -672,17 +863,19 @@ export class KnowledgeStore {
       projectId, branch: settings?.branch ?? null, verifiedBranch: settings?.verified_branch ?? null,
       verifiedCommit: settings?.verified_commit ?? null, observedCommit: null, freshness,
       sectionCount: sections.length + reviewedSections.length,
+      coverage: this.#coverage(projectId),
+      inventory: { eligibleFiles: this.#inventory(projectId).length, totalFiles: this.#inventory(projectId).length, observations: this.#inventory(projectId).length },
       openReviewCount: Number((this.#db.prepare(`SELECT count(*) AS count FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
         WHERE j.project_id=? AND r.resolution IS NULL`).get(projectId) as {count: number}).count),
       documents: [...new Set(sections.map(({ category }) => category))].map((id) => ({
         id, sectionCount: sections.filter(({ category }) => category === id).length,
       })),
       section: sectionId ? [...sections, ...reviewedSections].find((section) => section.id === sectionId) ?? null : null,
-      reviewedSections: reviewedSections.map(({ id, title, category, citation, freshness: sectionFreshness }) => ({ id, title, category, citation, freshness: sectionFreshness })),
-      sections: sections.map(({ id, title, category, citation, freshness: sectionFreshness }) => ({ id, title, category, citation, freshness: sectionFreshness })),
+      reviewedSections: reviewedSections.map(({ id, title, documentKey, parentId, category, citation, freshness: sectionFreshness }) => ({ id, title, documentKey, parentId, category, citation, freshness: sectionFreshness })),
+      sections: sections.map(({ id, title, documentKey, parentId, category, citation, freshness: sectionFreshness }) => ({ id, title, documentKey, parentId, category, citation, freshness: sectionFreshness })),
       jobs: refreshActivity.jobs, jobCount: refreshActivity.total, latestRefresh: refreshActivity.jobs[0] ?? null,
       reviews: this.#db.prepare(`SELECT r.id,r.reason,r.resolution,r.rationale,r.reviewer,r.resolved_at AS resolvedAt,
-        j.status,j.commit_id AS commitId,j.snapshot,j.provider_proposal AS providerProposal
+        j.status,j.commit_id AS commitId,json_set(json_remove(j.snapshot,'$.sections'),'$.inventoryFiles',json_array_length(j.snapshot,'$.sections')) AS snapshot,j.provider_proposal AS providerProposal
         FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
         WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 20`).all(projectId),
     };
@@ -702,6 +895,8 @@ export class KnowledgeStore {
       verifiedCommit: settings?.verified_commit ?? null,
       freshness: !settings?.verified_commit ? 'no-verified-refresh' : branchChanged ? 'primary-branch-changed' : 'primary-ref-unchecked',
       sectionCount, openReviewCount,
+      coverage: this.#coverage(projectId),
+      inventory: { eligibleFiles: this.#inventory(projectId).length, totalFiles: this.#inventory(projectId).length, observations: this.#inventory(projectId).length },
       latestRefresh: latest,
     };
   }

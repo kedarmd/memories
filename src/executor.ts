@@ -540,6 +540,7 @@ async function runAttempt(dataRoot: string, jobId: string, attemptId: string, sc
   const lock = new Database(join(resolve(dataRoot), '.memories-executor-lock.sqlite'));
   lock.pragma('busy_timeout = 1');
   let externalEffectsPossible = false;
+  let safeExecutorMessage: string | null = null;
   try {
     lock.exec('BEGIN IMMEDIATE');
     const store = new MemoriesStore(dataRoot);
@@ -547,11 +548,16 @@ async function runAttempt(dataRoot: string, jobId: string, attemptId: string, sc
       await Effect.runPromise(Effect.tryPromise({ try: () => scope.kind === 'refresh'
         ? codexRefresh(store, jobId, attemptId, scope.projectId)
         : codexExtract(store, jobId, attemptId, store.getExtractionCheckpoint(scope.projectId, scope.taskId, scope.checkpointId)), catch: (error) => {
-        if (error instanceof ExecutorFailure) externalEffectsPossible = error.externalEffectsPossible;
+        if (error instanceof ExecutorFailure) {
+          externalEffectsPossible = error.externalEffectsPossible;
+          safeExecutorMessage = safeExecutorFailureMessage(error.message);
+        }
         return error instanceof Error ? error : new Error(String(error));
       } }));
     } catch (error) {
-      failAttempt(store, jobId, attemptId, scope, error, interrupted || externalEffectsPossible);
+      failAttempt(store, jobId, attemptId, scope,
+        safeExecutorMessage ? new ExecutorFailure(safeExecutorMessage, externalEffectsPossible) : error,
+        interrupted || externalEffectsPossible);
     } finally { store.close(); }
   } finally {
     try { lock.exec('ROLLBACK'); } catch { /* The transaction is released on process exit. */ }
@@ -559,11 +565,35 @@ async function runAttempt(dataRoot: string, jobId: string, attemptId: string, sc
   }
 }
 
+function safeExecutorFailureMessage(message: string): string | null {
+  const exact = new Set([
+    'Codex executor timed out',
+    'Codex executor event stream exceeded its byte limit',
+    'Codex returned malformed structured output',
+    'Refresh output cites evidence outside the supplied pinned Git ranges',
+    'Refresh output cites an out-of-scope historical proposal or source',
+    'Refresh output contains duplicate document keys',
+    'Refresh output refers to an unknown parent document key',
+    'Refresh output contains a cyclic document hierarchy',
+  ]);
+  return exact.has(message) || /^Codex executor exited unsuccessfully \(\d+\)$/u.test(message) ? message : null;
+}
+
 function failAttempt(store: MemoriesStore, jobId: string, attemptId: string, scope: RunnerScope, error: unknown, uncertain: boolean): void {
   if (scope.kind === 'refresh') {
-    // Provider errors can include output or evidence. Preserve only a stable diagnostic.
+    // Provider errors can include output or evidence. Preserve only fixed executor diagnostics.
+    const safeProviderMessages = new Set([
+      'Refresh output cites evidence outside the supplied pinned Git ranges',
+      'Refresh output cites an out-of-scope historical proposal or source',
+      'Refresh output contains duplicate document keys',
+      'Refresh output refers to an unknown parent document key',
+      'Refresh output contains a cyclic document hierarchy',
+    ]);
+    const diagnostic = error instanceof Error && (safeProviderMessages.has(error.message) || error instanceof ExecutorFailure && /^(?:Codex executor exited unsuccessfully \(\d+\)|Codex executor timed out|Codex executor event stream exceeded its byte limit|Codex returned malformed structured output)$/u.test(error.message))
+      ? error.message : null;
     const message = uncertain
-      ? 'Provider refresh stopped without a valid proposal. Inspect the attempt before retry.'
+      ? diagnostic ? `Provider refresh stopped: ${diagnostic}. Inspect the attempt before retry.`
+        : 'Provider refresh stopped without a valid proposal. Inspect the attempt before retry.'
       : 'Provider refresh could not prepare or authorize its bounded evidence.';
     store.knowledge.failProvider(jobId, attemptId, message, uncertain);
   } else {

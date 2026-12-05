@@ -2,14 +2,22 @@ export type Citation = { commit: string; path: string; blob: string };
 export type CitationRange = Citation & { startLine: number; endLine: number };
 export type ReviewEvidence = { method: 'human-review'; reviewer: string; rationale: string; jobId: string; citations: CitationRange[] };
 export type ProjectSection = {
-  id: string; title?: string; category: string; markdown?: string; citation: Citation; citations?: CitationRange[];
+  id: string; documentKey?: string; parentId?: string | null; title?: string; category: string; markdown?: string; citation: Citation; citations?: CitationRange[];
   reviewEvidence?: ReviewEvidence | null; verification?: string; freshness?: string;
 };
+export type KnowledgeCoverage = {
+  inventory: { status: 'complete' | 'partial' | 'unknown'; eligibleFiles: number; totalFiles: number; omissions: string[] };
+  providerInput: { status: 'none' | 'complete' | 'partial'; sourceFiles: number; inputBytes: number; omissions: string[] };
+  documentation: { status: 'none' | 'partial' | 'complete'; acceptedDocuments: number; citedFiles: number; totalEligibleFiles: number };
+  verification: { status: 'none' | 'partial' | 'complete'; sourceValidatedDocuments: number; humanAcceptedDocuments: number; proposedDocuments: number };
+};
+export type InventorySummary = { eligibleFiles: number; totalFiles: number; observations: number };
 export type RefreshAttempt = { ordinal: number; status: string; startedAt: string; finishedAt: string | null; error: string | null };
 export type RefreshActivity = {
   id: string; status: string; commitId: string | null; error: string | null; createdAt: string;
   mode: 'local' | 'provider'; sourceScope: string[] | null;
   evidence: { mode: string; coverage: 'complete' | 'partial'; notes: string[] } | null;
+  coverage?: KnowledgeCoverage;
   attempts: RefreshAttempt[];
 };
 export type ProjectKnowledgeSummary = {
@@ -32,6 +40,7 @@ export type Checkpoint = {
 export type TaskRecord = { projectId: string; task: Omit<Task, 'checkpointCount' | 'latestCheckpointAt'>; checkpoints: Checkpoint[]; omittedCheckpointCount: number; truncated: boolean; limitations: string[] };
 export type Knowledge = ProjectKnowledgeSummary & {
   projectId: string; observedCommit: string | null; documents: Array<{ id: string; sectionCount: number }>;
+  inventory?: InventorySummary; coverage?: KnowledgeCoverage;
   sections: ProjectSection[]; reviewedSections: ProjectSection[]; section: ProjectSection | null;
   jobs: RefreshActivity[]; jobCount: number;
   reviews: Array<{ id: string; reason: string; resolution: string | null; rationale: string | null; reviewer: string | null; resolvedAt: string | null; status: string; commitId: string | null; snapshot: string | null; providerProposal: string | null }>;
@@ -40,6 +49,7 @@ export type SearchResult = {
   projectId: string; taskId: string | null; freshness: string; truncated: boolean; limitations: string[];
   matches: Array<
     | { kind: 'project-section'; id: string; documentId: string; category: string; markdown: string; citation: Citation; citations?: CitationRange[]; reviewEvidence?: ReviewEvidence | null; verification: string; freshness: string }
+    | { kind: 'source-observation'; id: string; path: string; category: string; markdown: string; citation: Citation; verification: string; freshness: string }
     | { kind: 'task-checkpoint'; id: string; taskId: string; summary: string; detailsExcerpt: string; detailsTruncated: boolean; createdAt: string; status: 'saved'; coverage: { status: string }; citations: Array<{ reference: string; kind: string; note?: string; verification: string }>; omittedCitationCount: number; verification: string; freshness: string }
   >;
 };

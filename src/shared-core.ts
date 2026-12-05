@@ -547,6 +547,8 @@ async function runCore(root: string): Promise<void> {
                 const records = result.matches.map((item) => item.kind === 'project-section'
                   ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`),
                     evidenceState: `${item.verification ?? 'unverified'}; freshness ${item.freshness ?? 'unknown'}` }
+                  : item.kind === 'source-observation'
+                    ? { id: item.id, kind: item.kind, text: item.markdown, citations: [`${item.path}@${item.citation.commit}`], evidenceState: `${item.verification}; freshness ${item.freshness}` }
                   : { id: item.id, kind: item.kind, text: `${item.summary}\n${item.detailsExcerpt}`, citations: Array.isArray(item.citations)
                     ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [],
                     evidenceState: `caller-reported; coverage ${String((item.coverage as { status?: unknown } | undefined)?.status ?? 'unknown')}; freshness historical` });

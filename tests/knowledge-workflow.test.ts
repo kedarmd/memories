@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -130,7 +131,7 @@ test('an interrupted local attempt needs explicit retry and cannot advance the m
   assert.equal((await restarted.knowledge.inspect(scope))?.verifiedCommit, first);
 });
 
-test('incomplete evidence and unresolved refs preserve the accepted marker', async (t) => {
+test('complete path inventory remains publishable when bounded lexical source observations are omitted', async (t) => {
   const { data, repo, git, commit } = fixture(t);
   const first = commit('billingInvoice');
   const store = new MemoriesStore(data);
@@ -144,20 +145,21 @@ test('incomplete evidence and unresolved refs preserve the accepted marker', asy
   writeFileSync(join(repo, 'huge.ts'), 'x'.repeat(200_000));
   git('add', 'huge.ts');
   git('commit', '-m', 'File exceeds analysis bounds');
+  const second = git('rev-parse', 'HEAD');
   const queued = await store.knowledge.enqueue(scope, () => false);
   assert.ok(queued);
   await store.knowledge.runNext();
-  const review = { ...scope, reviewId: queued.jobId, rationale: 'Review of the fixture scope.' };
-  assert.equal(store.knowledge.inspectJob({ ...scope, jobId: queued.jobId })?.status, 'review-required');
-  await assert.rejects(store.knowledge.resolve({ ...review, resolution: 'accept' }, () => false), /Partial local evidence/);
-  assert.equal((await store.knowledge.resolve({ ...review, resolution: 'dismiss' }, () => false))?.status, 'dismissed');
-  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, first);
+  const secondState = store.knowledge.inspectJob({ ...scope, jobId: queued.jobId }) as unknown as { status: string; evidence: { coverage: string; notes: string[] } | null };
+  assert.equal(secondState?.status, 'completed');
+  assert.equal(secondState.evidence?.coverage, 'complete');
+  assert.match(secondState.evidence?.notes.join(' ') ?? '', /source observations were omitted/u);
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, second);
 
   store.knowledge.configure({ ...scope, branch: 'missing' });
   const blocked = await store.knowledge.enqueue(scope, () => false);
   assert.equal(blocked?.status, 'failed');
   assert.equal(blocked?.pinnedCommit, null);
-  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, first);
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, second);
   assert.equal(store.knowledge.inspectJob({ projectId: 'other', jobId: queued.jobId }), null);
 });
 
@@ -196,6 +198,46 @@ test('additive migration indexes pre-existing saved checkpoints', async (t) => {
   assert.deepEqual(grant.prepare('SELECT selection_version FROM refresh_provider_settings WHERE project_id=?').get('upgrade'),
     { selection_version: 'legacy-selection-version' });
   grant.close();
+});
+
+test('migration separates legacy source inventory while preserving accepted documentation', async (t) => {
+  const { data, repo } = fixture(t);
+  mkdirSync(data, { mode: 0o700 });
+  const previousMigrations = join(repo, 'previous-migrations');
+  mkdirSync(join(previousMigrations, 'meta'), { recursive: true });
+  const source = new URL('../drizzle/', import.meta.url);
+  const journal = JSON.parse(readFileSync(new URL('meta/_journal.json', source), 'utf8')) as { entries: Array<{ tag: string; idx: number }> };
+  journal.entries = journal.entries.filter(({ idx }) => idx < 16);
+  writeFileSync(join(previousMigrations, 'meta', '_journal.json'), JSON.stringify(journal));
+  for (const { tag } of journal.entries) copyFileSync(new URL(`${tag}.sql`, source), join(previousMigrations, `${tag}.sql`));
+
+  const db = new Database(join(data, 'memories.sqlite'));
+  migrate(drizzle(db), { migrationsFolder: previousMigrations });
+  const path = 'src/index.ts';
+  const citation = JSON.stringify({ commit: 'a'.repeat(40), path, blob: 'b'.repeat(40) });
+  const legacyId = `section_${createHash('sha256').update(path).digest('hex').slice(0, 24)}`;
+  const accepted = '### Application overview\n\nAccepted architectural summary.';
+  db.prepare("INSERT INTO projects(id,name,git_root,created_at) VALUES('upgrade','Upgrade',NULL,'2026-01-01')").run();
+  db.prepare("INSERT INTO knowledge_projects(project_id,branch) VALUES('upgrade','main')").run();
+  db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation) VALUES(?,?,?,?,?)')
+    .run('upgrade', legacyId, 'modules', '### src/index.ts\n\n- Main entry point.', citation);
+  db.prepare('INSERT INTO knowledge_sections(project_id,id,category,markdown,citation,review_evidence) VALUES(?,?,?,?,?,?)')
+    .run('upgrade', 'accepted-overview', 'architecture', accepted, citation,
+      JSON.stringify({ method: 'human-review', reviewer: 'owner', rationale: 'Accepted before upgrade.', jobId: 'legacy-review', citations: [] }));
+  db.close();
+
+  const upgraded = new MemoriesStore(data);
+  t.after(() => upgraded.close());
+  const inspect = new Database(join(data, 'memories.sqlite'));
+  assert.deepEqual(inspect.prepare('SELECT path,markdown FROM knowledge_inventory WHERE project_id=?').all('upgrade'), [
+    { path, markdown: '### src/index.ts\n\n- Main entry point.' },
+  ]);
+  assert.deepEqual(inspect.prepare('SELECT id,markdown,document_key,title FROM knowledge_sections WHERE project_id=?').all('upgrade'), [
+    { id: 'accepted-overview', markdown: accepted, document_key: 'accepted-overview', title: 'Application overview' },
+  ]);
+  assert.equal((inspect.prepare('SELECT count(*) AS count FROM knowledge_fts WHERE section_id=?').get(legacyId) as { count: number }).count, 0);
+  assert.equal((inspect.prepare('SELECT count(*) AS count FROM knowledge_inventory_fts WHERE path=?').get(path) as { count: number }).count, 1);
+  inspect.close();
 });
 
 test('changed source cited by a historical decision proposal requires review', async (t) => {
@@ -276,14 +318,15 @@ test('stored browser freshness surfaces a configured branch change without check
   await store.knowledge.runNext();
   const current = store.knowledge.inspectStored(scope);
   assert.equal(current.freshness, 'primary-ref-unchecked');
-  assert.ok(current.sections.length > 0);
+  assert.equal(current.sections.length, 0, 'raw source observations are not published project documents');
+  assert.ok(current.inventory.observations > 0);
   store.knowledge.configure({ ...scope, branch: 'other' });
   const changed = store.knowledge.inspectStored(scope);
   assert.equal(changed.freshness, 'primary-branch-changed');
   assert.ok(changed.sections.every((section) => section.freshness === 'primary-branch-changed'));
 });
 
-test('explicit pinned path scope reaches bounded provider work after repository inventory limits', async (t) => {
+test('explicit pinned path scope stays separate from complete local inventory coverage', async (t) => {
   const { data, repo, git, commit } = fixture(t);
   for (let index = 0; index < 245; index += 1) {
     writeFileSync(join(repo, `module-${String(index).padStart(3, '0')}.ts`), `export const module${index} = ${index};\n`);
@@ -305,8 +348,8 @@ test('explicit pinned path scope reaches bounded provider work after repository 
   await store.knowledge.runNext();
   const fullState = store.knowledge.inspectJob({ ...scope, jobId: full.jobId });
   assert.ok(fullState);
-  assert.equal(fullState.status, 'review-required');
-  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, null);
+  assert.equal(fullState.status, 'completed');
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, pinned);
 
   const selected = 'module-244.ts';
   const bounded = await store.knowledge.enqueue({ ...scope, mode: 'provider', paths: [selected] }, () => false);
@@ -318,6 +361,6 @@ test('explicit pinned path scope reaches bounded provider work after repository 
   assert.deepEqual(boundedState.sourceScope, [selected]);
   assert.equal(boundedState.evidence.coverage, 'partial');
   assert.match(boundedState.evidence.notes.join(' '), /explicitly selected source paths/);
-  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, null);
+  assert.equal((await store.knowledge.inspect(scope))?.verifiedCommit, pinned);
   assert.equal(boundedState.pinnedCommit, pinned);
 });

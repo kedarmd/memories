@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { RefreshProviderWork } from '../src/knowledge-contracts.ts';
 import { buildRefreshProviderInput, MAX_REFRESH_INPUT_BYTES, validateRefreshProposal } from '../src/knowledge-provider-input.ts';
+import { deriveAnalysisGroups, nextAnalysisBatch } from '../src/knowledge-topology.ts';
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'memories-provider-source-'));
@@ -21,7 +22,10 @@ function fixture(t: TestContext) {
   git('add', '.');
   git('commit', '-qm', 'fixture source');
   const commit = git('rev-parse', 'HEAD');
-  const citation = (path: string) => ({ path, commit, blob: git('rev-parse', `${commit}:${path}`) });
+  const citation = (path: string) => {
+    const pinnedCommit = git('rev-parse', 'HEAD');
+    return { path, commit: pinnedCommit, blob: git('rev-parse', `${pinnedCommit}:${path}`) };
+  };
   const work: RefreshProviderWork = {
     root, commit, jobId: 'job', attemptId: 'attempt', projectId: 'project',
     model: 'fixture-only', consentVersion: 'consent', paths: [citation('billing.ts')], decisions: [],
@@ -69,7 +73,7 @@ test('validates supplied citation ranges and isolates historical observations, w
   const decisions = [{ proposalId: 'decision-relevant', paths: ['billing.ts'], text: 'Old billing decision.' }];
   const { manifest } = await buildRefreshProviderInput({ ...work, decisions }, redact);
   const ref = { path: 'billing.ts', blob: citation('billing.ts').blob, startLine: 1, endLine: 2 };
-  const section = { title: 'Billing', category: 'business', markdown: 'The source selects invoice billing. SYNTHETIC-SECRET', citations: [ref] };
+  const section = { documentKey: 'billing', parentKey: null, title: 'Billing', category: 'business', markdown: 'The source selects invoice billing. SYNTHETIC-SECRET', citations: [ref] };
   const observation = { proposalId: 'decision-relevant', explanation: 'Potentially still applicable.', citations: [ref] };
   const proposal = { status: 'proposed-unverified', sections: [section], observations: [observation], uncertainties: [] };
   const accepted = validateRefreshProposal(proposal, manifest, redact);
@@ -82,4 +86,67 @@ test('validates supplied citation ranges and isolates historical observations, w
   const unrelated = { path: 'second.ts', blob: citation('second.ts').blob, startLine: 1, endLine: 1 };
   assert.throws(() => validateRefreshProposal({ ...proposal, observations: [{ ...observation, citations: [unrelated] }] }, manifest, redact), /out-of-scope/);
   assert.throws(() => validateRefreshProposal({ ...proposal, status: 'verified' }, manifest, redact));
+});
+
+test('keeps stable semantic keys and rejects unknown or cyclic topic parents', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  const { manifest } = await buildRefreshProviderInput(work, redact);
+  const ref = { path: 'billing.ts', blob: citation('billing.ts').blob, startLine: 1, endLine: 1 };
+  const parent = { documentKey: 'billing', parentKey: null, title: 'Billing', category: 'business', markdown: 'Billing entry point.', citations: [ref] };
+  const child = { documentKey: 'billing-invoices', parentKey: 'billing', title: 'Invoice flow', category: 'modules', markdown: 'Invoice flow details.', citations: [ref] };
+  const valid = validateRefreshProposal({ status: 'proposed-unverified', sections: [parent, child], observations: [], uncertainties: [] }, manifest, redact);
+  assert.equal(valid.sections[1]?.parentKey, 'billing');
+  assert.throws(() => validateRefreshProposal({ status: 'proposed-unverified', sections: [{ ...child, parentKey: 'missing' }], observations: [], uncertainties: [] }, manifest, redact), /unknown parent/u);
+  assert.throws(() => validateRefreshProposal({ status: 'proposed-unverified', sections: [
+    { ...parent, parentKey: 'billing-invoices' }, child,
+  ], observations: [], uncertainties: [] }, manifest, redact), /cyclic/u);
+});
+
+test('a language-agnostic multi-module fixture yields bounded cross-file proposals with exact citations', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  const files = [
+    ['modules/a-invoices/api.ts', 'export function createInvoice(orderId: string) { return orderId; }'],
+    ['modules/a-invoices/store.py', 'def save_invoice(invoice):\n    return invoice.id'],
+    ['modules/b-payments/ledger.rs', 'pub fn post_payment(invoice_id: u64) -> u64 { invoice_id }'],
+    ['modules/b-payments/settlement.go', 'func settle(invoiceID string) string { return invoiceID }'],
+    ['modules/c-identity/claims.java', 'class Claims { String issuer() { return "fixture"; } }'],
+    ['modules/c-identity/policy.cs', 'public class Policy { public bool Allows() => true; }'],
+    ['modules/x-alerts/events.rb', 'def publish_event(name)\n  name\nend'],
+    ['modules/x-alerts/format.php', '<?php function format_alert($name) { return $name; }'],
+    ['modules/y-audit/trail.py', 'def audit(record):\n    return record'],
+    ['modules/y-audit/store.rs', 'pub fn record(id: u64) -> u64 { id }'],
+  ] as const;
+  writeFileSync(join(work.root, 'README.md'), '# Multi-module fixture\n\nInvoices, payments, identity and alerts are separate implementation areas.\n');
+  for (const [path, contents] of files) {
+    const target = join(work.root, path);
+    mkdirSync(join(target, '..'), { recursive: true });
+    writeFileSync(target, contents);
+  }
+  execFileSync('git', ['add', '.'], { cwd: work.root });
+  execFileSync('git', ['commit', '-qm', 'multi-module fixture'], { cwd: work.root });
+  const paths = [...files.map(([path]) => citation(path)), citation('README.md')];
+  const groups = deriveAnalysisGroups(paths.map(({ path }) => path));
+  const selected = nextAnalysisBatch(groups, new Set(), 4, 16);
+  const supplied = selected.flatMap(({ paths: members }) => members);
+  assert.equal(selected.length, 4);
+  assert.equal(supplied.length, 7);
+  assert.equal(groups.length, 6);
+  assert.ok(selected.every(({ id }) => /^group_[a-f0-9]{16}$/u.test(id)));
+  const { manifest } = await buildRefreshProviderInput({ ...work, commit: paths[0]!.commit,
+    paths: paths.filter(({ path }) => supplied.includes(path)), analysisGroups: selected,
+    inventoryFileCount: paths.length, analysisGroupCount: groups.length }, redact);
+  const citations = ['modules/a-invoices/api.ts', 'modules/b-payments/ledger.rs'].map((path) => ({
+    path, blob: citation(path).blob, startLine: 1, endLine: 1,
+  }));
+  const proposal = validateRefreshProposal({ status: 'proposed-unverified', sections: [{
+    documentKey: 'invoice-settlement', parentKey: null, title: 'Invoice and settlement lifecycle', category: 'business',
+    markdown: 'Invoice creation and payment settlement have distinct module responsibilities.', citations,
+  }], observations: [], uncertainties: [] }, manifest, redact);
+  assert.equal(proposal.sections[0]?.title, 'Invoice and settlement lifecycle');
+  assert.deepEqual(proposal.sections[0]?.citations.map(({ path }) => path), citations.map(({ path }) => path));
+  assert.equal(manifest.coverage?.inventoryGroups, 6);
+  assert.equal(manifest.coverage?.suppliedGroups, 4);
+  assert.ok(manifest.omissions.some((omission) => /other paths are outside this batch/u.test(omission)));
+  const rest = nextAnalysisBatch(groups, new Set(supplied), 4, 16);
+  assert.equal(rest.flatMap(({ paths: members }) => members).length, 4);
 });

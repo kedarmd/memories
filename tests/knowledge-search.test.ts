@@ -14,7 +14,9 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
       CREATE TABLE knowledge_projects(project_id TEXT, branch TEXT, verified_branch TEXT, verified_commit TEXT);
       INSERT INTO knowledge_projects VALUES ('mine','main','main','pinned');
       CREATE TABLE knowledge_sections(project_id TEXT, id TEXT, category TEXT, markdown TEXT, citation TEXT, review_evidence TEXT);
+      CREATE TABLE knowledge_inventory(project_id TEXT, path TEXT, category TEXT, markdown TEXT, citation TEXT);
       CREATE VIRTUAL TABLE knowledge_fts USING fts5(project_id UNINDEXED, section_id UNINDEXED, markdown, tokenize='porter unicode61');
+      CREATE VIRTUAL TABLE knowledge_inventory_fts USING fts5(project_id UNINDEXED, path UNINDEXED, markdown, tokenize='porter unicode61');
       CREATE TABLE checkpoints(id TEXT, project_id TEXT, task_id TEXT, status TEXT, summary TEXT, details TEXT, coverage TEXT, sources TEXT, created_at TEXT);
       CREATE VIRTUAL TABLE knowledge_task_fts USING fts5(checkpoint_id UNINDEXED, summary, details, tokenize='porter unicode61');
     `);
@@ -28,6 +30,9 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     addSection('mine', 'stale', 'Refund routing rules.', 'older');
     addSection('mine', 'boilerplate', 'Tracked source at the cited Git commit. Lexical observations from the committed file.');
     addSection('other', 'refund', 'Refund routing belongs to a private project.');
+    const observation = 'Deterministic source observation for the terrain generator entry point.';
+    db.prepare('INSERT INTO knowledge_inventory VALUES (?, ?, ?, ?, ?)').run('mine', 'src/world.ts', 'modules', observation, JSON.stringify({ commit: 'pinned', path: 'src/world.ts', blob: 'inventory-blob' }));
+    db.prepare('INSERT INTO knowledge_inventory_fts VALUES (?, ?, ?)').run('mine', 'src/world.ts', observation);
     db.prepare('INSERT INTO knowledge_fts VALUES (?, ?, ?)').run('mine', 'removed', 'Old refund provider.');
     const addCheckpoint = (id: string, projectId: string, taskId: string, summary: string, createdAt: string) => {
       db.prepare('INSERT INTO checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
@@ -59,6 +64,9 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'frobnicator' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'Where can I find the tracked source commit?' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'observed' }).matches, []);
+    const sourceMatch = searchKnowledge(db, { projectId: 'mine', query: 'terrain generator' }, 'pinned').matches[0];
+    assert.equal(sourceMatch?.kind, 'source-observation');
+    assert.equal(sourceMatch?.verification, 'deterministic-source-observation');
     assert.throws(() => searchKnowledge(db, { ...request, taskId: 'private' }), /scope/);
     addSection('mine', 'reviewed', 'Invoice settlement window.');
     const reviewEvidence = { method: 'human-review', reviewer: 'Fixture owner', rationale: 'Checked both source ranges.', jobId: 'review-job', citations: [

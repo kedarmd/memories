@@ -50,7 +50,7 @@ if (args[0] !== 'exec' || !['fixture-repository-model','replacement-global-model
 if (readdirSync(process.cwd()).length) process.exit(8);
 let prompt='';
 for await (const bytes of process.stdin) prompt+=bytes;
-const marker='Pinned source evidence follows as JSON data.\\n';
+const marker='Pinned source evidence and accepted-document index follow as JSON data.\\n';
 const index=prompt.lastIndexOf(marker);
 if (index < 0) process.exit(9);
 const input=JSON.parse(prompt.slice(index+marker.length));
@@ -70,7 +70,7 @@ renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
-const proposal={status:'proposed-unverified', sections:[{title:'Billing overview', category:'business',
+const proposal={status:'proposed-unverified', sections:[{documentKey:'billing-overview',parentKey:null,title:'Billing overview', category:'business',
   markdown:'Invoice lifecycle uses the billing gateway in the committed implementation.', citations:[cite]}],
   observations:mode==='semantic' ? [{proposalId:decision.proposalId,
     explanation:'The pinned invoice flag is false, which may conflict with the prior invoice requirement.',
@@ -180,7 +180,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const candidate = await enqueue();
   const proposal = await terminal(candidate);
   assert.equal(proposal.status, 'review-required', JSON.stringify(proposal));
-  assert.equal(proposal.providerProposal?.status, 'proposed-unverified');
+  assert.equal(proposal.providerProposal?.status, 'proposed-unverified', JSON.stringify(proposal));
   assert.equal((await enqueue()).jobId, candidate.jobId, 'same-pin pending proposals do not call the provider again');
   assert.deepEqual(JSON.parse(readFileSync(received, 'utf8')), { commit: first, blob, mode: 'valid' });
   assert.ok(proposal.attempts.some(({ manifest }) => manifest?.includes(blob)), 'manifest is available after the runner exits');
@@ -189,6 +189,20 @@ writeFileSync(output,JSON.stringify(proposal));
   const query = { ...scope, query: 'invoice lifecycle' };
   assert.match(JSON.stringify(await client.call('knowledge-search', query)), /Invoice lifecycle uses the billing gateway/,
     'the separately accepted scoped proposal remains searchable while the whole-repository marker is unchanged');
+  const revisionDb = new Database(join(root, 'memories.sqlite'));
+  const acceptedDocument = revisionDb.prepare("SELECT id,markdown FROM knowledge_sections WHERE project_id=? AND title='Billing overview'")
+    .get(scope.projectId) as { id: string; markdown: string };
+  revisionDb.prepare('UPDATE knowledge_sections SET markdown=? WHERE project_id=? AND id=?')
+    .run(`${acceptedDocument.markdown}\nConcurrent review edit.`, scope.projectId, acceptedDocument.id);
+  assert.match(JSON.stringify(await client.call('knowledge-search', { ...scope, query: 'concurrent review edit' })), /Concurrent review edit/,
+    'document updates refresh the lexical index');
+  await assert.rejects(client.call('knowledge-review', {
+    ...scope, reviewId: candidate.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+    rationale: 'The accepted base changed concurrently.',
+  }), /changed while this proposal was pending/u);
+  revisionDb.prepare('UPDATE knowledge_sections SET markdown=? WHERE project_id=? AND id=?')
+    .run(acceptedDocument.markdown, scope.projectId, acceptedDocument.id);
+  revisionDb.close();
   await client.call('knowledge-review', {
     ...scope, reviewId: candidate.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
     rationale: 'Compared the proposed technical description against the pinned source fixture.',
@@ -196,7 +210,9 @@ writeFileSync(output,JSON.stringify(proposal));
   const accepted = JSON.stringify(await client.call('knowledge-search', query));
   assert.match(accepted, /Invoice lifecycle uses the billing gateway/);
   assert.match(accepted, /human-review/);
-  assert.equal((await enqueue()).jobId, candidate.jobId, 'same-pin reviewed proposals do not call the provider again');
+  const exhausted = await terminal(await enqueue());
+  assert.equal(exhausted.status, 'completed', 'a subsequent same-pin refresh records that no unprocessed provider input remains');
+  assert.equal(existsSync(received), true, 'the exhausted batch does not invoke the provider again');
 
   // Start from a different commit after accepting the initial provider result.
   writeFileSync(join(repo, 'billing.ts'), `export const fixturePinnedBilling = false;\nconst api_key = "${secret}";\n`);

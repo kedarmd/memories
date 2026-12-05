@@ -19,10 +19,21 @@ type Primary = { branch: string; verified_branch: string | null; verified_commit
 type SectionRow = {
   id: string; category: KnowledgeSection['category']; markdown: string; citation: string; review_evidence: string | null; lexical: number;
 };
+type InventoryRow = { path: string; category: KnowledgeSection['category']; markdown: string; citation: string; lexical: number };
 type CheckpointRow = {
   id: string; summary: string; details: string; coverage: string; sources: string;
   created_at: string; lexical: number; details_truncated: number;
 };
+
+function matchInventory(db: Database.Database, query: string, projectId: string, currentCommit: string | null | undefined): InventoryRow[] {
+  if (!query || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_inventory_fts'").get()) return [];
+  return db.prepare(`SELECT i.path,i.category,i.markdown,i.citation,bm25(knowledge_inventory_fts) AS lexical
+    FROM knowledge_inventory_fts JOIN knowledge_inventory i
+      ON i.project_id=knowledge_inventory_fts.project_id AND i.path=knowledge_inventory_fts.path
+    WHERE knowledge_inventory_fts MATCH ? AND i.project_id=?
+    ORDER BY CASE WHEN json_extract(i.citation,'$.commit')=? THEN 0 ELSE 1 END,lexical,i.path LIMIT 24`)
+    .all(query, projectId, currentCommit ?? '') as InventoryRow[];
+}
 
 function freshnessFor(primary: Primary | undefined, currentCommit: string | null | undefined) {
   if (!primary?.verified_commit) return 'no-verified-refresh';
@@ -59,6 +70,7 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
       WHERE knowledge_fts MATCH ? AND s.project_id=?
       ORDER BY CASE WHEN json_extract(s.citation,'$.commit')=? THEN 0 ELSE 1 END, lexical, s.id LIMIT 24
     `).all(sectionMatch, input.projectId, currentPrimaryCommit ?? '') as SectionRow[] : [];
+    const inventoryRows = matchInventory(db, sectionMatch, input.projectId, currentPrimaryCommit);
 
     const match = terms.map((term) => `"${term}"`).join(' OR ');
     const checkpointRows = match && input.taskId ? db.prepare(`
@@ -89,6 +101,11 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
               : citation.commit === primary?.verified_commit ? freshness : 'citation-commit-mismatch',
         } };
       }),
+      ...inventoryRows.map(({ lexical, ...row }) => ({ lexical, item: {
+        kind: 'source-observation' as const, id: `inventory_${row.path}`, path: row.path, category: row.category,
+        markdown: row.markdown, citation: JSON.parse(row.citation) as GitCitation,
+        verification: 'deterministic-source-observation' as const, freshness: freshness,
+      } })),
       ...checkpointRows.map((row) => {
         const sources = JSON.parse(row.sources) as unknown[];
         return {
@@ -110,7 +127,7 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
     let used = 2;
     let truncated = sectionRows.length === 24 || checkpointRows.length === 24;
     for (const { item } of ranked) {
-      const key = item.kind === 'project-section' ? item.markdown : item.summary + '\0' + item.detailsExcerpt;
+      const key = item.kind === 'project-section' || item.kind === 'source-observation' ? item.markdown : item.summary + '\0' + item.detailsExcerpt;
       if (seen.has(key)) continue;
       const bytes = Buffer.byteLength(JSON.stringify(item)) + Number(matches.length > 0);
       if (matches.length >= MAX_RESULTS || used + bytes > MAX_CONTEXT_BYTES) {
