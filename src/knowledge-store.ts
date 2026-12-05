@@ -239,7 +239,9 @@ export class KnowledgeStore {
       const inventoryFiles = Math.max(this.#inventory(projectId).length, parsedSnapshot?.sections.length ?? 0, manifest?.coverage?.inventoryFiles ?? 0);
       const eligibleFiles = parsedSnapshot?.sections.length || inventoryFiles;
       const inputOmissions = manifest
-        ? [...manifest.omissions, ...(manifest.omittedPaths?.length ? [`Not supplied in this batch: ${manifest.omittedPaths.join(', ')}.`] : [])]
+        ? [...manifest.omissions,
+          ...(manifest.omittedPaths?.length ? [`Not supplied in this batch: ${manifest.omittedPaths.join(', ')}.`] : []),
+          ...(manifest.deferredPaths?.length ? [`Eligible paths deferred to later batches: ${manifest.deferredPaths.join(', ')}.`] : [])]
         : ['Authorized provider-input manifest is unavailable.'];
       const batchFiles = manifest?.batchPaths?.length ?? manifest?.sources.length ?? 0;
       const suppliedFiles = manifest?.coverage?.suppliedFiles ?? manifest?.sources.length ?? 0;
@@ -338,9 +340,16 @@ export class KnowledgeStore {
     const result = new Set<string>();
     for (const row of rows) {
       try {
-        const manifest = JSON.parse(row.manifest) as { sources?: Array<{ path?: string }>; batchPaths?: string[] };
-        for (const path of manifest.batchPaths ?? []) if (path) result.add(path);
-        for (const source of manifest.sources ?? []) if (source.path) result.add(source.path);
+        const manifest = JSON.parse(row.manifest) as { sources?: Array<{ path?: string }>; batchPaths?: string[]; omittedPaths?: string[]; deferredPaths?: string[] };
+        if (Array.isArray(manifest.deferredPaths)) {
+          for (const source of manifest.sources ?? []) if (source.path) result.add(source.path);
+          const deferred = new Set(manifest.deferredPaths);
+          for (const path of manifest.omittedPaths ?? []) if (!deferred.has(path)) result.add(path);
+        } else {
+          // Legacy manifests treated every path in the completed batch as terminal.
+          for (const path of manifest.batchPaths ?? []) if (path) result.add(path);
+          for (const source of manifest.sources ?? []) if (source.path) result.add(source.path);
+        }
       } catch { /* Malformed legacy manifests do not count as covered input. */ }
     }
     return result;
@@ -537,7 +546,7 @@ export class KnowledgeStore {
     const { job } = this.#providerState(work.projectId, work.jobId, work.attemptId);
     const manifest = parseRefreshManifest(manifestRaw);
     const batchPaths = manifest.batchPaths ?? [];
-    if (manifest.commit !== work.commit || manifest.sources.length || !batchPaths.length ||
+    if (manifest.commit !== work.commit || manifest.sources.length || manifest.deferredPaths?.length || !batchPaths.length ||
         batchPaths.some((path) => !manifest.omittedPaths?.includes(path))) {
       throw new Error('Provider omission receipt does not match an empty bounded source batch');
     }
@@ -747,7 +756,9 @@ export class KnowledgeStore {
     const suppliedFiles = manifest?.sources.length ?? 0;
     const batchFiles = manifest?.batchPaths?.length ?? suppliedFiles;
     const omissions = manifest
-      ? [...manifest.omissions, ...(manifest.omittedPaths?.length ? [`Not supplied in this batch: ${manifest.omittedPaths.join(', ')}.`] : [])]
+      ? [...manifest.omissions,
+        ...(manifest.omittedPaths?.length ? [`Not supplied in this batch: ${manifest.omittedPaths.join(', ')}.`] : []),
+        ...(manifest.deferredPaths?.length ? [`Eligible paths deferred to later batches: ${manifest.deferredPaths.join(', ')}.`] : [])]
       : [];
     const nonBatchOmissions = omissions.filter((note) => !/outside this batch|other groups are outside/iu.test(note));
     const sourceCitations = documents.flatMap(({ citation, citations }) => citations?.length ? citations : [citation]);

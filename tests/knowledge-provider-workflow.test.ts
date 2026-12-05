@@ -56,9 +56,10 @@ const index=prompt.lastIndexOf(marker);
 if (index < 0) process.exit(9);
 const input=JSON.parse(prompt.slice(index+marker.length));
 const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
-const moduleSources=mode==='multi-batch' ? input.sources.filter(({path})=>path.startsWith('module-')) : [];
-const source=mode==='multi-batch' ? moduleSources[0] : input.sources.find(({path})=>path==='billing.ts');
-if (!source || (mode==='multi-batch' ? !source.text.includes('fixtureModule') : !source.text.includes('fixturePinnedBilling') || !source.text.includes('REDACTED'))) process.exit(10);
+const moduleMode=mode==='multi-batch'||mode==='budget-batch';
+const moduleSources=moduleMode ? input.sources.filter(({path})=>mode==='multi-batch'?path.startsWith('module-'):path.startsWith('budget-')) : [];
+const source=moduleMode ? moduleSources[0] : input.sources.find(({path})=>path==='billing.ts');
+if (!source || (mode==='multi-batch' ? !source.text.includes('fixtureModule') : mode==='budget-batch' ? !source.text.includes('fixtureBudgetModule') : !source.text.includes('fixturePinnedBilling') || !source.text.includes('REDACTED'))) process.exit(10);
 if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
 if (mode === 'scoped' && input.sources.some(({path})=>path!=='billing.ts')) process.exit(14);
@@ -67,18 +68,20 @@ const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringif
 if (mode === 'semantic' && (!decision || !decision.text.includes(${JSON.stringify(decisionText)}))) process.exit(13);
 const signalPath=${JSON.stringify(received)};
 writeFileSync(signalPath+'.tmp', JSON.stringify({commit:input.commit, blob:source.blob, mode,
-  ...(mode==='scoped' ? {paths:input.sources.map(({path})=>path)} : {}), ...(mode==='crash' ? {pid:process.pid} : {})}));
+  ...(mode==='scoped'||mode==='budget-batch' ? {paths:input.sources.map(({path})=>path)} : {}), ...(mode==='crash' ? {pid:process.pid} : {})}));
 renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
 const priorTopic=mode==='multi-batch' && input.existingDocuments?.some(({documentKey})=>documentKey==='module-overview');
-const documentKey=mode==='multi-batch' ? priorTopic || source.path==='module-000.ts' ? 'module-overview' : source.path.replace(/[^a-z0-9]+/giu,'-').toLowerCase() : 'billing-overview';
+const documentKey=mode==='multi-batch' ? priorTopic || source.path==='module-000.ts' ? 'module-overview' : source.path.replace(/[^a-z0-9]+/giu,'-').toLowerCase()
+  : mode==='budget-batch' ? source.path.replace(/[^a-z0-9]+/giu,'-').toLowerCase() : 'billing-overview';
 const second=moduleSources[1];
 const citations=mode==='multi-batch' && !priorTopic && source.path==='module-000.ts' && second
   ? [cite,{path:second.path,blob:second.blob,startLine:second.startLine,endLine:second.startLine}] : [cite];
-const proposal={status:'proposed-unverified', sections:[{documentKey,parentKey:null,title:mode==='multi-batch' ? source.path : 'Billing overview', category:'business',
-  markdown:mode==='multi-batch' ? priorTopic ? 'Updated using one changed module only.' : source.path==='module-000.ts' ? 'Cross-file module overview from two source files.' : 'This module exports one fixture function.' : 'Invoice lifecycle uses the billing gateway in the committed implementation.', citations}],
+const proposal={status:'proposed-unverified', sections:[{documentKey,parentKey:null,title:moduleMode ? source.path : 'Billing overview', category:'business',
+  markdown:mode==='multi-batch' ? priorTopic ? 'Updated using one changed module only.' : source.path==='module-000.ts' ? 'Cross-file module overview from two source files.' : 'This module exports one fixture function.'
+    : mode==='budget-batch' ? 'This bounded source exports one fixture module.' : 'Invoice lifecycle uses the billing gateway in the committed implementation.', citations}],
   observations:mode==='semantic' ? [{proposalId:decision.proposalId,
     explanation:'The pinned invoice flag is false, which may conflict with the prior invoice requirement.',
     citations:[cite]}] : [],uncertainties:[]};
@@ -297,7 +300,7 @@ writeFileSync(output,JSON.stringify(proposal));
     const request = await client.call('refresh-enqueue', { ...providerInput, paths: modulePaths }) as RefreshRequest;
     const review = await terminal(request);
     assert.equal(review.status, 'review-required', JSON.stringify(review));
-    const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as { batchPaths?: string[]; omittedPaths?: string[] };
+    const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as { batchPaths?: string[]; omittedPaths?: string[]; deferredPaths?: string[] };
     assert.ok(manifest.batchPaths?.length && manifest.batchPaths.length <= 16);
     assert.deepEqual(manifest.omittedPaths, []);
     for (const path of manifest.batchPaths) assert.ok(!covered.has(path), `batch repeated ${path}`);
@@ -336,12 +339,13 @@ writeFileSync(output,JSON.stringify(proposal));
     const review = await terminal(request);
     assert.equal(review.status, 'review-required', JSON.stringify(review));
     const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as {
-      batchPaths?: string[]; omittedPaths?: string[]; existingDocuments?: Array<{ documentKey: string }>;
+      batchPaths?: string[]; omittedPaths?: string[]; deferredPaths?: string[]; existingDocuments?: Array<{ documentKey: string }>;
     };
     assert.ok(manifest.batchPaths?.length);
     if (batch === 0) {
       assert.ok(manifest.batchPaths.includes('a-token.ts'));
       assert.deepEqual(manifest.omittedPaths, ['a-token.ts'], 'a path excluded from provider input does not block eligible later paths');
+      assert.deepEqual(manifest.deferredPaths, [], 'terminally ineligible paths are not marked budget-deferred');
       assert.ok(manifest.batchPaths.includes('module-000.ts'));
       assert.ok(manifest.existingDocuments?.some(({ documentKey }) => documentKey === 'module-overview'),
         'reconciliation considers the relevant document even after 30 unrelated topics');
@@ -375,6 +379,46 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.equal(readFileSync(received, 'utf8'), beforeExhausted, 'the partial terminal batch does not invoke the provider again');
   assert.equal(await verifiedCommit(), verifiedAfterSemantic, 'partial inventory batches do not advance the verified inventory marker');
   assert.match(JSON.stringify(await client.call('task-load', task)), new RegExp(historical.id));
+
+  const budgetPaths = Array.from({ length: 16 }, (_, index) => `budget-${String(index).padStart(3, '0')}.ts`);
+  for (const [index, path] of budgetPaths.entries()) {
+    writeFileSync(join(repo, path), `export const fixtureBudgetModule${index} = ${index};\nexport const payload = '${'x'.repeat(2_200)}';\n`);
+  }
+  git('add', ...budgetPaths);
+  git('commit', '-m', 'Add provider input budget fixture');
+  writeFileSync(behavior, 'budget-batch');
+  const budgetCovered = new Set<string>();
+  let previousDeferred = new Set<string>();
+  for (let batch = 0; batch < 4 && budgetCovered.size < budgetPaths.length; batch += 1) {
+    const request = await client.call('refresh-enqueue', { ...providerInput, paths: budgetPaths }) as RefreshRequest;
+    const review = await terminal(request);
+    assert.equal(review.status, 'review-required', JSON.stringify(review));
+    const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as {
+      batchPaths?: string[]; omittedPaths?: string[]; deferredPaths?: string[]; sources?: Array<{ path: string }>;
+    };
+    const actuallySent = (JSON.parse(readFileSync(received, 'utf8')) as { paths: string[] }).paths;
+    assert.deepEqual(actuallySent, manifest.sources?.map(({ path }) => path), 'the manifest records the paths actually sent to the provider');
+    assert.ok(manifest.batchPaths?.length);
+    assert.ok(manifest.sources?.length);
+    const deferredPaths = manifest.deferredPaths ?? [];
+    assert.deepEqual(deferredPaths, manifest.omittedPaths,
+      'these files have eligible excerpts and are deferred only because the current input is full');
+    if (batch === 0) assert.ok(deferredPaths.length > 0, 'the first batch must defer eligible source files');
+    else assert.ok(manifest.sources.some(({ path }) => previousDeferred.has(path)),
+      'a previously deferred eligible path must reach a later provider input');
+    for (const { path } of manifest.sources) {
+      assert.ok(!budgetCovered.has(path), `provider input repeated already supplied path ${path}`);
+      budgetCovered.add(path);
+    }
+    previousDeferred = new Set(deferredPaths);
+    await client.call('knowledge-review', {
+      ...scope, reviewId: request.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+      rationale: `Reviewed provider-input-budget batch ${batch + 1}.`,
+    });
+    assert.equal((await inspect(request)).status, 'completed');
+  }
+  assert.deepEqual([...budgetCovered].sort(), budgetPaths.slice().sort(),
+    'repeated accepted batches eventually supply every eligible explicit path despite the per-call byte limit');
 
   writeFileSync(behavior, 'block');
   const running = await client.call('refresh-enqueue', { ...providerInput, paths: ['billing.ts'] }) as RefreshRequest;

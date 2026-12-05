@@ -101,6 +101,8 @@ test('reports source excerpts removed by the final provider prompt budget', asyn
     `final prompt trimming must remove a path that survived the earlier source cap (preselected=${preBudgetSources.length}, final=${manifest.sources.length}, bytes=${bytes})`);
   assert.deepEqual(manifest.batchPaths, paths.slice().sort());
   assert.deepEqual(manifest.omittedPaths, paths.filter((path) => !suppliedPaths.includes(path)).sort());
+  assert.deepEqual(manifest.deferredPaths, manifest.omittedPaths,
+    'eligible excerpts trimmed from provider input remain candidates for a later batch');
   assert.deepEqual([...new Set(manifest.groups?.flatMap(({ paths: members }) => members) ?? [])].sort(), suppliedPaths);
   assert.equal(manifest.coverage?.suppliedFiles, suppliedPaths.length);
   assert.ok(bytes <= MAX_REFRESH_INPUT_BYTES);

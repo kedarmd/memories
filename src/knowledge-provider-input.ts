@@ -15,6 +15,7 @@ const manifestSchema = z.object({
   groups: z.array(z.object({ id: z.string().regex(/^group_[a-f0-9]{16}$/u), paths: z.array(z.string().min(1).max(300)).min(1).max(16) }).strict()).max(4).optional(),
   batchPaths: z.array(z.string().min(1).max(300)).max(240).optional(),
   omittedPaths: z.array(z.string().min(1).max(300)).max(240).optional(),
+  deferredPaths: z.array(z.string().min(1).max(300)).max(240).optional(),
   existingDocuments: z.array(z.object({ documentKey: z.string().min(1).max(120), redactedSha256: z.string().regex(/^[a-f0-9]{64}$/u), revisionHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() }).strict()).max(24).optional(),
   coverage: z.object({ inventoryFiles: z.number().int().nonnegative(), inventoryGroups: z.number().int().nonnegative(), suppliedGroups: z.number().int().nonnegative(), suppliedFiles: z.number().int().nonnegative() }).strict().optional(),
   omissions: z.array(z.string().max(250)).max(8),
@@ -82,7 +83,7 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
     const omittedPaths = batchPaths;
     const note = 'No source excerpt in this selected batch was eligible for provider input; these paths remain uncovered.';
     return { prompt: '', bytes: 0, manifest: manifestSchema.parse({
-      commit: work.commit, sources: [], groups: [], batchPaths, omittedPaths,
+      commit: work.commit, sources: [], groups: [], batchPaths, omittedPaths, deferredPaths: [],
       decisions: [], existingDocuments: [],
       coverage: { inventoryFiles: work.inventoryFileCount ?? work.paths.length,
         inventoryGroups: work.analysisGroupCount ?? work.analysisGroups?.length ?? deriveAnalysisGroups(work.paths.map(({ path }) => path)).length,
@@ -177,7 +178,9 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
   if (input.existingDocuments.length < (work.existingDocuments?.length ?? 0)) omissions.push('The existing-document index was shortened to fit the provider input bound.');
   if (selected.length < sources.length && !omissions.includes('The provider input byte limit was reached.')) omissions.push('The provider input byte limit was reached.');
   const batchPaths = [...new Set(work.paths.map(({ path }) => path))];
+  const eligiblePaths = new Set(sources.map(({ path }) => path));
   let omittedPaths = batchPaths.filter((path) => !suppliedPaths.has(path));
+  let deferredPaths = omittedPaths.filter((path) => eligiblePaths.has(path));
   while (true) {
     input.omissions = [...new Set([
       ...omissions,
@@ -186,6 +189,7 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
       ...(selected.length < sources.length && !omissions.includes('The provider input byte limit was reached.')
         ? ['The provider input byte limit was reached.'] : []),
       ...(omittedPaths.length ? [`${omittedPaths.length} selected batch path${omittedPaths.length === 1 ? ' was' : 's were'} omitted before provider input and remain uncovered.`] : []),
+      ...(deferredPaths.length ? [`${deferredPaths.length} eligible path${deferredPaths.length === 1 ? ' was' : 's were'} deferred to a later provider batch by the input budget.`] : []),
     ])].slice(0, 8);
     prompt = `${INSTRUCTIONS}\n${JSON.stringify(input)}`;
     if (Buffer.byteLength(prompt) <= MAX_REFRESH_INPUT_BYTES) break;
@@ -204,12 +208,13 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
       input.coverage.suppliedGroups = groups.length;
       input.coverage.suppliedFiles = selected.length;
       omittedPaths = batchPaths.filter((path) => !suppliedPaths.has(path));
+      deferredPaths = omittedPaths.filter((path) => eligiblePaths.has(path));
     } else throw new Error('Provider refresh metadata exceeds the bounded input limit.');
   }
   const bytes = Buffer.byteLength(prompt);
   const manifest = manifestSchema.parse({
     commit: input.commit, omissions: input.omissions, inputBytes: bytes, groups: input.groups,
-    batchPaths, omittedPaths,
+    batchPaths, omittedPaths, deferredPaths,
     coverage: input.coverage,
     existingDocuments: input.existingDocuments.map((doc, index) => ({
       documentKey: doc.documentKey, redactedSha256: createHash('sha256').update(JSON.stringify(doc)).digest('hex'),
