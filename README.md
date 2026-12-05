@@ -46,7 +46,7 @@ In the coding agent, ask:
 
 > Use memories-refresh for example-app, with main as the primary branch. Refresh in local mode and inspect the result.
 
-Use your actual registered project ID and local primary branch. The default refresh reads committed Git evidence without a model call. It does not include uncommitted changes or fetch remote branches. Wait for the reported result; review-required refreshes need your explicit decision. Repeat after meaningful commits or merges when you want updated project knowledge.
+Use your actual registered project ID and local primary branch. The default refresh reads committed Git evidence without a model call. It does not include uncommitted changes or fetch remote branches. Ask the agent to inspect progress until it reports a completed, failed or review-required result; review-required refreshes need your explicit decision. Repeat after meaningful commits or merges when you want updated project knowledge.
 
 ### 5. Work and save progress
 
@@ -93,7 +93,7 @@ Press Ctrl+C in the terminal to stop the browser server. Browser search and loca
 For synthesized memory-chat answers, explicitly configure the global Codex CLI executor with a model you approve. Replace `APPROVED_MODEL` with an available model identifier:
 
 ```sh
-printf '%s\\n' '{"provider":"codex-cli","model":"APPROVED_MODEL","consentCategories":[],"enabled":true}' | memories executor-configure
+printf '%s\n' '{"provider":"codex-cli","model":"APPROVED_MODEL","consentCategories":[],"enabled":true}' | memories executor-configure
 ```
 
 In Memory chat, select the one-question inference checkbox before submitting. Retrieved memory snippets and the question may be sent outside your machine; do not include confidential data unless you approve that provider exposure. The conversation is not persisted by Memories. Repository-source proposals and checkpoint extraction require separate explicit consent; see the [provider refresh guide](docs/DAILY_WORKFLOW.md#provider-backed-technical-proposals) and [extraction guide](docs/STAGE4_EXTRACTION.md#consent-and-configuration).
