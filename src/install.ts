@@ -1,5 +1,5 @@
 import {
-  chmodSync, chownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync,
+  chmodSync, chownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -46,6 +46,30 @@ function checkParents(path: string): void {
     const stat = lstatSync(parent, { throwIfNoEntry: false });
     if (stat && !stat.isDirectory()) throw new Error(`Unsafe parent directory: ${parent}`);
   }
+}
+
+// Only the explicitly selected harness root may be reached through symlinks.
+// Resolve its nearest existing ancestor once, retaining a missing suffix for a
+// fresh installation. All managed descendants still use checkParents/snapshot.
+function canonicalConfigRoot(path: string): string {
+  let ancestor = path;
+  const suffix: string[] = [];
+  while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+    if (ancestor === '/') throw new Error(`Missing configuration ancestor: ${path}`);
+    const parent = dirname(ancestor);
+    suffix.unshift(ancestor.slice(parent === '/' ? 1 : parent.length + 1));
+    ancestor = parent;
+  }
+  let canonical: string;
+  try { canonical = realpathSync(ancestor); }
+  catch { throw new Error(`Unable to resolve configuration directory: ${ancestor}`); }
+  const stat = lstatSync(canonical);
+  if (!stat.isDirectory()) throw new Error(`Unsafe configuration directory: ${ancestor}`);
+  if (canonical !== ancestor && (canonical === '/' ||
+      (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o022) !== 0)) {
+    throw new Error(`Symlinked configuration directory must resolve to a current-user-owned directory not writable by group or others: ${canonical}`);
+  }
+  return join(canonical, ...suffix);
 }
 
 function file(path: string): string | undefined {
@@ -125,18 +149,30 @@ function installer(args: string[]): void {
   const adaptersOnly = operation === 'disable' && capture;
   const home = resolve(process.env.HOME || homedir());
   const dataBase = process.env.XDG_DATA_HOME || join(home, '.local/share');
-  const codex = resolve(process.env.CODEX_HOME || join(home, '.codex'));
-  const opencode = resolve(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode'));
+  const codexPath = resolve(process.env.CODEX_HOME || join(home, '.codex'));
+  const opencodePath = resolve(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode'));
+  const codex = target === 'opencode' ? codexPath : canonicalConfigRoot(codexPath);
+  const opencode = target === 'codex' ? opencodePath : canonicalConfigRoot(opencodePath);
   const bin = join(home, '.local/bin/memories');
   const statePath = join(home, '.local/bin/memories-install.json');
   const stateText = file(statePath);
-  let previous: { dataDir: string; owned: string[] } | undefined;
+  const configRootsSchema = z.object({ codex: z.string().min(1).optional(), opencode: z.string().min(1).optional() }).strict();
+  type ConfigRoots = z.infer<typeof configRootsSchema>;
+  let previous: { dataDir: string; owned: string[]; configRoots: ConfigRoots } | undefined;
   if (stateText) {
     try {
-      const value = JSON.parse(stateText) as { dataDir?: unknown; owned?: unknown };
+      const value = JSON.parse(stateText) as { dataDir?: unknown; owned?: unknown; configRoots?: unknown };
       if (typeof value.dataDir !== 'string' || !Array.isArray(value.owned) || !value.owned.every(item => typeof item === 'string')) throw new Error();
-      previous = { dataDir: value.dataDir, owned: value.owned };
+      previous = { dataDir: value.dataDir, owned: value.owned, configRoots: configRootsSchema.parse(value.configRoots ?? {}) };
     } catch { throw new Error('Invalid Memories installer state file.'); }
+  }
+  const configRoots: ConfigRoots = { ...previous?.configRoots };
+  for (const [harness, root] of [['codex', codex], ['opencode', opencode]] as const) {
+    if (target !== 'all' && target !== harness) continue;
+    if (configRoots[harness] && configRoots[harness] !== root) {
+      throw new Error(`Configuration directory changed for ${harness}; restore the original directory (${configRoots[harness]}) or select it explicitly before changing the installation.`);
+    }
+    if (installing) configRoots[harness] = root;
   }
   const owned = new Set(previous?.owned ?? []);
   const requestedData = resolve(dataOverride || process.env.MEMORIES_DATA_DIR || previous?.dataDir || join(dataBase, 'memories'));
@@ -304,7 +340,7 @@ function installer(args: string[]): void {
     managed(bin, { kind: 'link', value: launcher }, false);
     owned.delete(bin);
   }
-  const stateAfter = operation === 'uninstall' ? undefined : JSON.stringify({ dataDir: data, owned: [...owned] }, null, 2) + '\n';
+  const stateAfter = operation === 'uninstall' ? undefined : JSON.stringify({ dataDir: data, owned: [...owned], configRoots }, null, 2) + '\n';
   plan(statePath, stateAfter ? { kind: 'file', value: stateAfter } : undefined);
 
   console.log(`Data directory (preserved): ${data}`);
