@@ -55,6 +55,13 @@ export const saveCheckpointInput = z.object({
 export const updateCheckpointInput = saveCheckpointInput.extend({ sessionId: idSchema }).strict();
 export const loadTaskInput = z.object({ projectId: idSchema, taskId: idSchema }).strict();
 export const loadTaskBriefingInput = loadTaskInput.extend({ sessionId: idSchema }).strict();
+export const projectScopeInput = z.object({ projectId: idSchema }).strict();
+export const browserPageInput = z.object({
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+}).strict();
+export const browserProjectPageInput = browserPageInput;
+export const browserTaskPageInput = projectScopeInput.extend(browserPageInput.shape).strict();
 export const associateSessionInput = z.object({
   projectId: idSchema, taskId: idSchema, sessionId: idSchema,
   sessionAgent: safeText(100), workspace: safeText(2_000),
@@ -104,6 +111,8 @@ export type TaskPacket = {
   projectId: string;
   task: TaskRecord;
   checkpoints: CheckpointRecord[];
+  omittedCheckpointCount: number;
+  truncated: boolean;
   limitations: string[];
 };
 export type TaskBriefing = TaskPacket & {
@@ -287,6 +296,46 @@ export class MemoriesStore {
   }
 
   close(): void { this.#db.close(); }
+
+  listProjects(raw: unknown = {}) {
+    const page = browserProjectPageInput.parse(raw);
+    const total = Number((this.#db.prepare('SELECT count(*) AS total FROM projects').get() as SqlRow).total);
+    const rows = this.#db.prepare('SELECT id,name,git_root,created_at FROM projects ORDER BY name COLLATE NOCASE,id LIMIT ? OFFSET ?')
+      .all(page.limit, page.offset) as SqlRow[];
+    const items = rows.map((row) => {
+      return {
+        id: String(row.id), name: String(row.name), ...(row.git_root === null ? {} : { gitRoot: String(row.git_root) }),
+        createdAt: String(row.created_at), knowledge: this.knowledge.summaryStored({ projectId: String(row.id) }),
+      };
+    });
+    return { items, offset: page.offset, limit: page.limit, total, hasMore: page.offset + items.length < total };
+  }
+
+  getProject(raw: unknown) {
+    const { projectId } = projectScopeInput.parse(raw);
+    const row = this.#db.prepare('SELECT id,name,git_root,created_at FROM projects WHERE id=?').get(projectId) as SqlRow | undefined;
+    if (!row) return null;
+    return { id: String(row.id), name: String(row.name), ...(row.git_root === null ? {} : { gitRoot: String(row.git_root) }),
+      createdAt: String(row.created_at), knowledge: { ...this.knowledge.summaryStored({ projectId }), ...this.knowledge.inspectStored({ projectId }) } };
+  }
+
+  listTasks(raw: unknown) {
+    const { projectId, offset, limit } = browserTaskPageInput.parse(raw);
+    if (!this.#db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new Error('Unknown project');
+    const total = Number((this.#db.prepare('SELECT count(*) AS total FROM tasks WHERE project_id=?').get(projectId) as SqlRow).total);
+    const items = this.#db.prepare(`SELECT t.id,t.project_id,t.objective,t.created_at,
+      count(c.id) AS checkpoint_count,max(c.created_at) AS latest_checkpoint_at
+      FROM tasks t LEFT JOIN checkpoints c ON c.project_id=t.project_id AND c.task_id=t.id
+      WHERE t.project_id=? GROUP BY t.id ORDER BY t.created_at DESC,t.id LIMIT ? OFFSET ?`)
+      .all(projectId, limit, offset).map((value) => {
+        const row = value as SqlRow;
+        return {
+          id: String(row.id), projectId: String(row.project_id), objective: String(row.objective), createdAt: String(row.created_at),
+          checkpointCount: Number(row.checkpoint_count), ...(row.latest_checkpoint_at === null ? {} : { latestCheckpointAt: String(row.latest_checkpoint_at) }),
+        };
+      });
+    return { items, offset, limit, total, hasMore: offset + items.length < total };
+  }
 
   migrate(): void {
     const migrationsFolder = fileURLToPath(new URL('../drizzle/', import.meta.url));
@@ -715,10 +764,14 @@ export class MemoriesStore {
     if (!taskRow) return null;
     const checkpointRows = this.#db.prepare(`SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? ORDER BY created_at DESC, id LIMIT 20`)
       .all(input.projectId, input.taskId) as SqlRow[];
+    const checkpointTotal = Number((this.#db.prepare('SELECT count(*) AS count FROM checkpoints WHERE project_id = ? AND task_id = ?')
+      .get(input.projectId, input.taskId) as SqlRow).count);
     return {
       projectId: input.projectId,
       task: this.#taskFromRow(taskRow),
       checkpoints: checkpointRows.map((row) => this.#checkpointFromRow(row)),
+      omittedCheckpointCount: Math.max(0, checkpointTotal - checkpointRows.length),
+      truncated: checkpointTotal > checkpointRows.length,
       limitations: [
         'Source references are recorded caller metadata and have not been independently verified.',
         'Saved checkpoints preserve the caller-reported coverage; partial or unknown coverage may omit work.',

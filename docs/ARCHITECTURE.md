@@ -44,7 +44,7 @@ Suggested logical modules (modular monolith; not microservices):
 | Extraction/reconciliation | Structured proposals, evidence linkage, doc maintenance | Direct unvalidated DB writes |
 | Git evidence | Read-only diffs, ancestry/commit/source checking | Project memory authority by itself |
 | MCP/agent adapters | Harness integration, capability detection, event normalization | Core storage logic |
-| UI/API | Read-only explorer, search, chat, job/review status | Duplicate business rules |
+| UI/API | Read-only explorer, search, job/review status | Duplicate business rules |
 | CLI/setup | Global config, project registration, explicit integration installation | Automatic modification of repo files during init |
 
 Start with simple interfaces and cohesive modules; don't implement a generic plugin runtime before needed.
@@ -127,6 +127,7 @@ The UI's simple search is deterministic and no-LLM. Memory-only chat can call th
 - On-demand startup must coordinate simultaneous callers, reuse the existing core across projects, handle stale ownership/crashes, and stay alive while clients or pending jobs require it. Shut down when idle with no outstanding work. The first implementation gate exercises two real MCP clients plus CLI, multi-project isolation, protocol lifecycle/errors, and restart recovery. F5 JSON IPC is not MCP evidence. Exact production IPC/HTTP and ownership strategy remains subject to that gate.
 - The core and database stay usable if the default headless agent is unavailable; AI-dependent jobs show actionable errors, without silently switching providers.
 - Respect project isolation on every request and every background job. Limit local network exposure; authenticate/authorize local API access as justified by the host threat model. Never assume localhost alone solves all security concerns.
+- The Batch C browser explorer binds only to IPv4 loopback and exposes an allowlist of bounded GET-only project/task/document/search routes. A reusable-per-process random bearer token is delivered in the URL fragment, moved into browser session storage, and removed from the address bar; the API checks the token, Host, and any supplied Origin/Fetch Metadata. It does not enable CORS or accept write methods. Browser reads do not enqueue refresh work or inspect Git; the current primary ref is explicitly shown as unchecked. Starting the app can resume previously authorized queued work through the normal worker lifecycle.
 
 ## 10. Explicitly deferred
 

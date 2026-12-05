@@ -73,9 +73,14 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
     const ranked = [
       ...sectionRows.map(({ lexical, review_evidence, ...row }) => {
         const citation = JSON.parse(row.citation) as GitCitation;
+        const reviewEvidence = review_evidence ? JSON.parse(review_evidence) as {
+          method?: string; reviewer?: string; rationale?: string; jobId?: string;
+          citations?: Array<GitCitation & { startLine: number; endLine: number }>;
+        } : null;
         return { lexical, item: {
           kind: 'project-section' as const, ...row, documentId: row.category, citation, verification: review_evidence ? 'human-review' as const : 'git-tree' as const,
-          reviewEvidence: review_evidence ? JSON.parse(review_evidence) as unknown : null,
+          citations: reviewEvidence?.citations ?? null,
+          reviewEvidence,
           freshness: review_evidence
             ? currentPrimaryCommit === null || currentPrimaryCommit === undefined ? 'primary-ref-unchecked'
               : citation.commit === currentPrimaryCommit ? 'at-observed-primary' : 'primary-ref-moved'
@@ -91,7 +96,7 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
           item: {
             kind: 'task-checkpoint' as const, id: row.id, taskId: input.taskId!, summary: row.summary,
             detailsExcerpt: row.details, detailsTruncated: Boolean(row.details_truncated),
-            createdAt: row.created_at, coverage: JSON.parse(row.coverage) as unknown,
+            createdAt: row.created_at, status: 'saved' as const, coverage: JSON.parse(row.coverage) as unknown,
             citations: sources.slice(0, 3), omittedCitationCount: Math.max(0, sources.length - 3),
             verification: 'caller-reported-unverified' as const,
             freshness: 'historical-task-record' as const,

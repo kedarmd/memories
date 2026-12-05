@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc --project tsconfig.web.json --noEmit",
     "test": "node --experimental-strip-types --test-concurrency=1 --test tests/*.test.ts",
     "test:mcp": "node --experimental-strip-types --test --test-reporter=spec tests/mcp-integration.test.ts",
     "test:live-extraction": "node --experimental-strip-types --test --test-reporter=spec tests/extraction-live.test.ts",
@@ -16,7 +16,8 @@
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",
     "spike:f5": "node --experimental-strip-types --test-reporter=spec --test tests/runtime-f5.test.ts",
-    "build": "tsc --project tsconfig.build.json"
+    "build:web": "vite build",
+    "build": "npm run check && tsc --project tsconfig.build.json && npm run build:web"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -24,13 +25,23 @@
     "drizzle-orm": "^0.45.4",
     "effect": "^3.0.0",
     "jsonc-parser": "^3.3.1",
+    "lucide-react": "^1.87.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
     "smol-toml": "^1.9.1",
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
     "drizzle-kit": "^0.31.11",
-    "typescript": "^5.9.0"
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.0",
+    "vite": "^6.4.6"
   }
 }
