@@ -90,7 +90,7 @@ Use SQLite WAL, foreign keys, indexed scopes, short transactions, and a busy tim
 
 **No mandatory embeddings in V1.** Build a search-provider boundary so semantic/vector candidates can be introduced if benchmark results justify them. Do not automatically spawn an AI ranking agent on every retrieval.
 
-The UI's simple search is deterministic and no-LLM. Memory-only chat can call the global executor to synthesize sourced answers from retrieved records; it cannot inspect the repository.
+The UI's simple search is deterministic and no-LLM. Temporary memory-only chat retrieves scoped records first and can call the configured global executor only after a separate per-question opt-in. The prompt contains only bounded retrieved records and the question; the temporary workspace has no repository files. Chat history and answers are not persisted.
 
 ## 7. Capture, skills, and execution contract
 
@@ -127,7 +127,7 @@ The UI's simple search is deterministic and no-LLM. Memory-only chat can call th
 - On-demand startup must coordinate simultaneous callers, reuse the existing core across projects, handle stale ownership/crashes, and stay alive while clients or pending jobs require it. Shut down when idle with no outstanding work. The first implementation gate exercises two real MCP clients plus CLI, multi-project isolation, protocol lifecycle/errors, and restart recovery. F5 JSON IPC is not MCP evidence. Exact production IPC/HTTP and ownership strategy remains subject to that gate.
 - The core and database stay usable if the default headless agent is unavailable; AI-dependent jobs show actionable errors, without silently switching providers.
 - Respect project isolation on every request and every background job. Limit local network exposure; authenticate/authorize local API access as justified by the host threat model. Never assume localhost alone solves all security concerns.
-- The Batch C browser explorer binds only to IPv4 loopback and exposes an allowlist of bounded GET-only project/task/document/search routes. A reusable-per-process random bearer token is delivered in the URL fragment, moved into browser session storage, and removed from the address bar; the API checks the token, Host, and any supplied Origin/Fetch Metadata. It does not enable CORS or accept write methods. Browser reads do not enqueue refresh work or inspect Git; the current primary ref is explicitly shown as unchecked. Starting the app can resume previously authorized queued work through the normal worker lifecycle.
+- The browser explorer binds only to IPv4 loopback and exposes bounded project/task/document/search routes plus narrowly scoped POST routes for review resolution and temporary chat. A reusable-per-process random bearer token is delivered in the URL fragment, moved into browser session storage, and removed from the address bar; the API checks the token, Host, and any supplied Origin/Fetch Metadata. It does not enable CORS. Review writes reuse the existing pinned-ref, single-resolution transaction. Chat calls no model unless the user opts in for that request; it never reads Git or repository files and does not persist the conversation. Starting the app can resume previously authorized queued work through the normal worker lifecycle.
 
 ## 10. Explicitly deferred
 

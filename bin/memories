@@ -1,28 +1,41 @@
 #!/bin/sh
 set -eu
-entry_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-if [ -z "${MEMORIES_DATA_DIR-}" ] && [ -f "$entry_dir/memories-install.json" ]; then
-  MEMORIES_DATA_DIR=$(node -e 'const s=require(process.argv[1]); process.stdout.write(s.dataDir)' "$entry_dir/memories-install.json")
+install_state=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.local/bin/memories-install.json
+if [ -z "${MEMORIES_DATA_DIR-}" ] && [ -f "$install_state" ]; then
+  MEMORIES_DATA_DIR=$(node -e 'const s=require(process.argv[1]); process.stdout.write(s.dataDir)' "$install_state")
   export MEMORIES_DATA_DIR
 fi
 script_path=$(readlink -f -- "$0")
 repo_dir=$(dirname -- "$(dirname -- "$script_path")")
+if [ -f "$repo_dir/dist/cli.js" ]; then
+  runtime_dir="$repo_dir/dist"
+  runtime_ext=js
+else
+  runtime_dir="$repo_dir/src"
+  runtime_ext=ts
+fi
+run_entry() {
+  entry=$1
+  shift
+  if [ "$runtime_ext" = js ]; then exec node "$runtime_dir/$entry.js" "$@"; fi
+  exec node --experimental-strip-types "$runtime_dir/$entry.ts" "$@"
+}
 case "${1-}" in
-  install|disable|uninstall) exec node --experimental-strip-types "$repo_dir/src/install.ts" "$@" ;;
+  install|disable|uninstall) run_entry install "$@" ;;
   capture-stage|capture-discard)
     action=${1#capture-}
     shift
     case "$#" in
-      0) exec node --experimental-strip-types "$repo_dir/src/capture.ts" "$action" ;;
+      0) run_entry capture "$action" ;;
       2)
         if [ "$1" = '--data-dir' ] && [ -n "$2" ]; then
-          exec node --experimental-strip-types "$repo_dir/src/capture.ts" "$action" "$2"
+          run_entry capture "$action" "$2"
         fi
         ;;
     esac
     printf 'Usage: memories capture-%s [--data-dir DIR] < input.json\n' "$action" >&2
     exit 2
     ;;
-  mcp) shift; exec node --experimental-strip-types "$repo_dir/src/mcp.ts" "$@" ;;
-  *) exec node --experimental-strip-types "$repo_dir/src/cli.ts" "$@" ;;
+  mcp) shift; run_entry mcp "$@" ;;
+  *) run_entry cli "$@" ;;
 esac

@@ -117,7 +117,7 @@ Combine explicit Git-aware read-only refresh and current-state documentation gen
 
 React/Vite project/task/checkpoint explorer and read-only documentation browser with FTS5 search. Use the accepted runtime and knowledge contracts; develop independent UI components in parallel. Retain private local access and no implicit refresh or inference. Acceptance includes representative developer navigation, scope isolation, search quality and accessibility.
 
-### Batch D — V1 Completion (remaining M3.1 + M3.3; proposed)
+### Batch D — V1 Completion (remaining M3.1 + M3.3; active, approved as #31)
 
 Memory-only temporary chat, developer conflict review UI, remaining secure local service/distribution packaging and integrated release validation. Reuse the minimal installer from Batch A instead of implementing it twice. Prove upgrade/reinstall, lifecycle, privacy, recovery, cross-project and concurrent-session isolation, and end-to-end cross-agent continuity. Do not defer applicable earlier safety gates to this release batch.
 

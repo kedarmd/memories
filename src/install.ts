@@ -12,6 +12,7 @@ import { z } from 'zod';
 
 const repo = resolve(import.meta.dirname, '..');
 const launcher = join(repo, 'bin/memories');
+const captureEntrypoint = import.meta.url.endsWith('.ts') ? join(repo, 'src/capture.ts') : join(repo, 'dist/capture.js');
 const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume', 'memories-refresh'];
 const objectSchema = z.record(z.string(), z.unknown());
 const jsonOptions = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
@@ -227,7 +228,7 @@ function installer(args: string[]): void {
     if (hooks !== undefined && !objectSchema.safeParse(hooks).success) throw new Error(`Invalid hooks object: ${path}`);
     const existing = objectAt(content, path, keys);
     if (existing !== undefined && !Array.isArray(existing)) throw new Error(`Invalid Stop hooks: ${path}`);
-    const handler = join(repo, 'src/capture.ts');
+    const handler = captureEntrypoint;
     const command = ['node', '--experimental-strip-types', handler, 'codex-stop', data].map(shellWord).join(' ');
     const item = { hooks: [{ type: 'command', command, timeout: 30 }] };
     const entries: unknown[] = existing ?? [];
@@ -281,7 +282,7 @@ function installer(args: string[]): void {
     if (!installing) { asset(path, undefined, 'javascript'); return; }
     const template = file(join(repo, 'adapters/opencode-capture.ts'));
     if (!template) throw new Error('Missing OpenCode capture template.');
-    const value = template.replaceAll('__MEMORIES_CAPTURE_PATH__', () => JSON.stringify(join(repo, 'src/capture.ts')))
+    const value = template.replaceAll('__MEMORIES_CAPTURE_PATH__', () => JSON.stringify(captureEntrypoint))
       .replaceAll('__MEMORIES_CAPTURE_DATA_DIR__', () => JSON.stringify(data));
     asset(path, value, 'javascript');
   }
@@ -296,7 +297,8 @@ function installer(args: string[]): void {
   }
   if (installing) {
     const before = snapshot(bin);
-    managed(bin, { kind: 'link', value: launcher }, true);
+    const npmOwnedLauncher = before?.kind === 'link' && resolve(dirname(bin), before.value) === resolve(launcher);
+    if (!npmOwnedLauncher) managed(bin, { kind: 'link', value: launcher }, true);
     if (!before) owned.add(bin);
   } else if (operation === 'uninstall' && owned.has(bin)) {
     managed(bin, { kind: 'link', value: launcher }, false);

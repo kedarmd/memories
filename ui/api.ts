@@ -34,7 +34,7 @@ export type Knowledge = ProjectKnowledgeSummary & {
   projectId: string; observedCommit: string | null; documents: Array<{ id: string; sectionCount: number }>;
   sections: ProjectSection[]; reviewedSections: ProjectSection[]; section: ProjectSection | null;
   jobs: RefreshActivity[]; jobCount: number;
-  reviews: Array<{ id: string; reason: string; resolution: string | null }>;
+  reviews: Array<{ id: string; reason: string; resolution: string | null; rationale: string | null; reviewer: string | null; resolvedAt: string | null; status: string; commitId: string | null; snapshot: string | null; providerProposal: string | null }>;
 };
 export type SearchResult = {
   projectId: string; taskId: string | null; freshness: string; truncated: boolean; limitations: string[];
@@ -43,6 +43,7 @@ export type SearchResult = {
     | { kind: 'task-checkpoint'; id: string; taskId: string; summary: string; detailsExcerpt: string; detailsTruncated: boolean; createdAt: string; status: 'saved'; coverage: { status: string }; citations: Array<{ reference: string; kind: string; note?: string; verification: string }>; omittedCitationCount: number; verification: string; freshness: string }
   >;
 };
+export type ChatResult = SearchResult & { answer: { answer: string; citedRecordIds: string[]; uncertainty: string } | null; message: string };
 
 let token: string | null = null;
 export function getSessionToken(): string | null {
@@ -60,6 +61,17 @@ export async function api<T>(path: string): Promise<T> {
   const session = getSessionToken();
   if (!session) throw new Error('This browser session has no access token. Restart `memories ui` and open its latest link.');
   const response = await fetch(`/api${path}`, { headers: { authorization: `Bearer ${session}`, accept: 'application/json' }, credentials: 'same-origin' });
+  const payload = await response.json() as { result?: T; error?: string; message?: string };
+  if (!response.ok) throw new Error(payload.message ?? payload.error ?? `Request failed (${response.status})`);
+  if (!('result' in payload)) throw new Error('The local browser API returned an invalid response.');
+  return payload.result as T;
+}
+
+export async function apiPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const session = getSessionToken();
+  if (!session) throw new Error('This browser session has no access token. Restart `memories ui` and open its latest link.');
+  const response = await fetch(`/api${path}`, { method: 'POST', headers: { authorization: `Bearer ${session}`, accept: 'application/json', 'content-type': 'application/json' },
+    credentials: 'same-origin', body: JSON.stringify(body), ...(signal ? { signal } : {}) });
   const payload = await response.json() as { result?: T; error?: string; message?: string };
   if (!response.ok) throw new Error(payload.message ?? payload.error ?? `Request failed (${response.status})`);
   if (!('result' in payload)) throw new Error('The local browser API returned an invalid response.');

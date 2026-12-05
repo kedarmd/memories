@@ -582,8 +582,8 @@ export class KnowledgeStore {
     }
     if (cancelled()) throw new Error('Review cancelled before commit');
     return this.#db.transaction(() => {
-      const result = this.#db.prepare('UPDATE knowledge_reviews SET resolution=?,rationale=?,resolved_at=? WHERE id=? AND resolution IS NULL')
-        .run(resolution, rationale, new Date().toISOString(), reviewId);
+      const result = this.#db.prepare('UPDATE knowledge_reviews SET resolution=?,rationale=?,reviewer=?,resolved_at=? WHERE id=? AND resolution IS NULL')
+        .run(resolution, rationale, reviewer ?? null, new Date().toISOString(), reviewId);
       if (result.changes !== 1) throw new Error('Review item was already resolved');
       if (resolution === 'accept') {
         if (job.status === 'review-required' && !job.provider_proposal && JSON.parse(job.snapshot ?? 'null').coverage !== 'complete') {
@@ -637,7 +637,9 @@ export class KnowledgeStore {
       reviewedSections: reviewedSections.map(({ id, category, citation, freshness }) => ({ id, category, citation, freshness })),
       sections: sections.map(({ id, category, citation }) => ({ id, category, citation })),
       jobs: this.#db.prepare('SELECT id,status,commit_id,error FROM refresh_jobs WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20').all(projectId),
-      reviews: this.#db.prepare(`SELECT r.* FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
+      reviews: this.#db.prepare(`SELECT r.id,r.reason,r.resolution,r.rationale,r.reviewer,r.resolved_at AS resolvedAt,
+        j.status,j.commit_id AS commitId,j.snapshot,j.provider_proposal AS providerProposal
+        FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
         WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 20`).all(projectId),
     };
   }
@@ -679,7 +681,9 @@ export class KnowledgeStore {
       reviewedSections: reviewedSections.map(({ id, title, category, citation, freshness: sectionFreshness }) => ({ id, title, category, citation, freshness: sectionFreshness })),
       sections: sections.map(({ id, title, category, citation, freshness: sectionFreshness }) => ({ id, title, category, citation, freshness: sectionFreshness })),
       jobs: refreshActivity.jobs, jobCount: refreshActivity.total, latestRefresh: refreshActivity.jobs[0] ?? null,
-      reviews: this.#db.prepare(`SELECT r.* FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
+      reviews: this.#db.prepare(`SELECT r.id,r.reason,r.resolution,r.rationale,r.reviewer,r.resolved_at AS resolvedAt,
+        j.status,j.commit_id AS commitId,j.snapshot,j.provider_proposal AS providerProposal
+        FROM knowledge_reviews r JOIN refresh_jobs j ON j.id=r.id
         WHERE j.project_id=? ORDER BY j.created_at DESC,j.rowid DESC LIMIT 20`).all(projectId),
     };
   }

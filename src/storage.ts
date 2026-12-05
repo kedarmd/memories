@@ -363,11 +363,13 @@ export class MemoriesStore {
       throw new Error('Repository source-file consent also requires source-reference-metadata consent');
     }
     const version = createHash('sha256').update(JSON.stringify([input.provider, input.model, categories])).digest('hex');
+    const previousUpdatedAt = this.#db.prepare('SELECT updated_at FROM executor_settings WHERE id=1').get() as { updated_at?: string } | undefined;
+    const updatedAt = new Date(Math.max(Date.now(), previousUpdatedAt?.updated_at ? Date.parse(previousUpdatedAt.updated_at) + 1 : 0)).toISOString();
     const tx = this.#db.transaction(() => {
       this.#db.prepare(`INSERT INTO executor_settings (id, provider, model, consent_categories, enabled, updated_at)
         VALUES (1, ?, ?, ?, 1, ?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, model=excluded.model,
         consent_categories=excluded.consent_categories, enabled=1, updated_at=excluded.updated_at`)
-        .run(input.provider, input.model, JSON.stringify(categories), timestamp());
+        .run(input.provider, input.model, JSON.stringify(categories), updatedAt);
       this.#markConsentStaleJobs(version, 'Provider, model, or data consent changed before execution');
     });
     tx.immediate();
@@ -377,7 +379,11 @@ export class MemoriesStore {
   disableExecutor(): { enabled: false } {
     const tx = this.#db.transaction(() => {
       this.#markConsentStaleJobs(null, 'Provider/model consent was disabled; external effects are uncertain');
-      this.#db.prepare('DELETE FROM executor_settings WHERE id = 1').run();
+      const configured = this.#db.prepare('SELECT updated_at FROM executor_settings WHERE id=1').get() as { updated_at?: string } | undefined;
+      if (configured) {
+        const updatedAt = new Date(Math.max(Date.now(), configured.updated_at ? Date.parse(configured.updated_at) + 1 : 0)).toISOString();
+        this.#db.prepare('UPDATE executor_settings SET enabled=0,updated_at=? WHERE id=1').run(updatedAt);
+      }
     });
     tx.immediate();
     return { enabled: false };
@@ -408,7 +414,14 @@ export class MemoriesStore {
     const row = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
     if (!row || row.provider !== 'codex-cli') return null;
     const model = String(row.model);
+    // This stable identity is persisted with Batch B repository-source grants.
     return { provider: 'codex-cli', model, selectionVersion: createHash('sha256').update(JSON.stringify([row.provider, model])).digest('hex') };
+  }
+
+  executorAuthorizationGeneration(): string | null {
+    const row = this.#db.prepare('SELECT provider,model,updated_at FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
+    if (!row || row.provider !== 'codex-cli') return null;
+    return createHash('sha256').update(JSON.stringify([row.provider, row.model, row.updated_at])).digest('hex');
   }
 
   enqueueExtraction(raw: unknown): Record<string, unknown> {

@@ -44,6 +44,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .load-more-button { margin-top: 12px; }
 .load-more-button span { color: #8d9c93; font-size: 9px; font-weight: 500; }
 .load-search-tasks { grid-column: 1 / -1; justify-self: start; }
+.chat-form { display: grid; gap: 12px; }
+.chat-label { display: block; color: var(--soft); font-size: 11px; font-weight: 600; }
+.chat-input { width: 100%; resize: vertical; border: 1px solid var(--line); border-radius: 8px; padding: 11px; color: var(--soft); background: #111715; font-size: 12px; line-height: 1.55; }
+.consent-check { display: flex; align-items: flex-start; gap: 9px; max-width: 760px; color: var(--muted); font-size: 11px; line-height: 1.55; }
+.consent-check input { margin-top: 3px; accent-color: var(--accent); }
+.chat-response { margin-top: 14px; }
+.chat-response .eyebrow { margin-bottom: 12px; }
+.review-actions { display: flex; gap: 8px; margin-top: 10px; }
+.review-json { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); background: #101614; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-size: 10px; }
 .sidebar-spacer { flex: 1; }
 .local-note { border: 1px solid var(--line); border-radius: 10px; padding: 12px; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .local-note strong { display: block; color: var(--soft); font-size: 11px; font-weight: 600; margin-bottom: 4px; }

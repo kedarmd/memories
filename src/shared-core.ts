@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
-import { runExecutorRunner } from './executor.ts';
+import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -22,9 +22,12 @@ const MAX_CLIENT_PENDING_BYTES = 1_000_000;
 const MAX_OUTBOUND_BYTES_PER_CLIENT = 4_000_000;
 const STARTUP_MS = 5_000;
 const REQUEST_MS = 10_000;
+const CHAT_REQUEST_MS = 190_000;
 const idleMs = 1_000;
 const IPC_PROTOCOL_VERSION = 1;
+const cliEntrypoint = () => fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url));
 const CoreIdentitySchema = z.object({ protocolVersion: z.literal(IPC_PROTOCOL_VERSION), coreId: z.string().uuid(), pid: z.number().int(), dataRoot: z.string() }).strict();
+const ChatRunnerMetadataSchema = z.object({ pid: z.number().int().min(2), startTime: z.string().min(1).max(100), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u) }).strict();
 const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
@@ -56,6 +59,8 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('browser-task'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('browser-knowledge'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('browser-search'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-review-resolve'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('browser-chat'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('cancel'), requestId: z.string().uuid() }).strict(),
   z.object({ op: z.literal('ack'), responseId: z.string().uuid() }).strict(),
 ]);
@@ -66,6 +71,14 @@ export function parseCoreIdentity(value: unknown, expectedDataRoot: string): z.i
   const identity = CoreIdentitySchema.parse(value);
   if (identity.dataRoot !== expectedDataRoot) throw new Error('Core endpoint identity does not match configured data root');
   return identity;
+}
+
+function readChatRunnerMetadata(path: string): z.infer<typeof ChatRunnerMetadataSchema> | null {
+  if (!existsSync(path)) return null;
+  const metadata = lstatSync(path);
+  if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || (metadata.mode & 0o600) !== 0o600 ||
+      (process.getuid && metadata.uid !== process.getuid())) throw new Error('Chat ownership metadata is not a private regular file');
+  return ChatRunnerMetadataSchema.parse(JSON.parse(readFileSync(path, 'utf8')) as unknown);
 }
 
 function paths(root: string): { root: string; dir: string; socket: string; lock: string } {
@@ -206,6 +219,9 @@ async function runCore(root: string): Promise<void> {
   let workerActive = false;
   let workerUnsafe = false;
   let activeRunner: ChildProcess | undefined;
+  let activeChatRunner: ChildProcess | undefined;
+  let activeChatRunnerStartTime: string | null = null;
+  let activeChatRunnerAttemptId: string | null = null;
   let activeRunnerScope: { refreshProjectId?: string; attemptId: string } | undefined;
   let activeRunnerStartTime: string | null = null;
   let serverClosed = false;
@@ -215,7 +231,7 @@ async function runCore(root: string): Promise<void> {
     if (file) writeFileSync(file, JSON.stringify({ clients: clients.size, pending: [...pendingBySocket.values()].reduce((sum, count) => sum + count, 0), outboundPeers: outboundBySocket.size, activeRequests: activeRequests.size, inflight }), { mode: 0o600 });
   };
   const finalizeStop = () => {
-    if (!closing || !serverClosed || inflight || workerActive || activeRunner) return;
+    if (!closing || !serverClosed || inflight || workerActive || activeRunner || activeChatRunner) return;
     try { unlinkSync(endpoint.socket); } catch { /* stale endpoint recovery handles missing sockets */ }
     try { owner.exec('ROLLBACK'); } catch { /* SQLite releases this lock on process exit too. */ }
     owner.close(); store.close();
@@ -227,6 +243,7 @@ async function runCore(root: string): Promise<void> {
     if (idle) clearTimeout(idle);
     server.close(() => { serverClosed = true; finalizeStop(); });
     if (activeRunner?.pid) { try { process.kill(-activeRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
+    if (activeChatRunner?.pid) { try { process.kill(-activeChatRunner.pid, 'SIGTERM'); } catch { /* Process group already exited. */ } }
     for (const client of clients) client.destroy();
   };
   const scheduleIdle = () => {
@@ -288,7 +305,7 @@ async function runCore(root: string): Promise<void> {
           if (closing && refresh) { fail('Core is shutting down'); break; }
           let child: ChildProcess;
           try {
-            child = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('./cli.ts', import.meta.url)), 'executor-runner', endpoint.root,
+            child = spawn(process.execPath, ['--experimental-strip-types', cliEntrypoint(), 'executor-runner', endpoint.root,
               jobId, attemptId, projectId, ...runnerArgs], { detached: true, stdio: 'ignore', env: process.env });
           } catch (error) {
             fail(error instanceof Error ? error.message : 'Could not start executor runner');
@@ -391,6 +408,14 @@ async function runCore(root: string): Promise<void> {
     if (!activeRunnerScope || activeRunnerScope.refreshProjectId !== undefined) return;
     await drainActiveExecutorForConsentChange();
   };
+  const drainActiveChatRunner = async () => {
+    if (!activeChatRunner?.pid) return;
+    const pid = activeChatRunner.pid;
+    const startTime = activeChatRunnerStartTime;
+    if (!startTime) { workerUnsafe = true; throw new Error('Active memory chat identity is unavailable; refusing consent revocation without confirmed cleanup'); }
+    try { store.terminateOrphanRunner(pid, startTime); }
+    catch (error) { workerUnsafe = true; throw error; }
+  };
   const handle = async (socket: Socket, line: string) => {
     let id = 'invalid';
     inflight++;
@@ -420,6 +445,7 @@ async function runCore(root: string): Promise<void> {
       if (request.op !== 'identity' && Number.isFinite(delay) && delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(delay, 5_000)));
       if (cancelled.delete(id)) throw Object.assign(new Error('Request cancelled before operation commit'), { code: 'cancelled' });
       let revokeActiveExecutor = false;
+      let revokeActiveChat = false;
       let revokeRefreshProjectId: string | undefined;
       let revokeRefreshAll = false;
       const result = await Effect.runPromise(Effect.tryPromise({
@@ -435,11 +461,14 @@ async function runCore(root: string): Promise<void> {
             case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
-                const prior = store.executorConfiguration();
                 const priorSelection = store.executorSelection();
+                const priorConfiguration = store.executorConfiguration();
+                const priorChatGeneration = store.executorAuthorizationGeneration();
                 const configured = store.configureExecutor(request.input);
-                revokeActiveExecutor = Boolean(prior && prior.consentVersion !== configured.consentVersion);
                 const selection = store.executorSelection();
+                const configuration = store.executorConfiguration();
+                revokeActiveExecutor = priorConfiguration?.consentVersion !== configuration?.consentVersion;
+                revokeActiveChat = priorChatGeneration !== store.executorAuthorizationGeneration();
                 store.knowledge.executorChanged(selection);
                 revokeRefreshAll = priorSelection?.selectionVersion !== selection?.selectionVersion;
                 return configured;
@@ -448,6 +477,7 @@ async function runCore(root: string): Promise<void> {
             case 'executor-disable': {
               return withInvocationGate(endpoint.root, () => {
                 revokeActiveExecutor = true;
+                revokeActiveChat = true;
                 const disabled = store.disableExecutor();
                 store.knowledge.executorChanged(null);
                 revokeRefreshAll = true;
@@ -493,12 +523,97 @@ async function runCore(root: string): Promise<void> {
             case 'browser-task': return store.loadTask(request.input);
             case 'browser-knowledge': return store.knowledge.inspectStored(request.input);
             case 'browser-search': return store.knowledge.searchStored(request.input);
+            case 'browser-review-resolve': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'browser-chat': {
+              const input = z.object({ projectId: z.string().min(1).max(120), query: z.string().trim().min(1).max(500), taskId: z.string().min(1).max(120).optional(), allowInference: z.boolean() }).strict().parse(request.input);
+              // Bind consent to the globally approved model generation when
+              // this request enters the core, before retrieval/preflight work.
+              const approvedSelection = input.allowInference ? store.executorSelection() : null;
+              const approvedGeneration = input.allowInference ? store.executorAuthorizationGeneration() : null;
+              const result = store.knowledge.searchStored({ projectId: input.projectId, query: input.query, ...(input.taskId ? { taskId: input.taskId } : {}) });
+              if (!input.allowInference) return { ...result, answer: null, message: 'Retrieved saved-memory matches only. No model was called.' };
+              if (!result.matches.length) return { ...result, answer: null, message: 'No matching saved memories were found. No model was called.' };
+              if (workerActive || store.queuedExtractionExists() || store.knowledge.queued()) {
+                throw new Error('The shared AI worker is busy. Try chat inference after queued extraction and refresh work completes.');
+              }
+              if (workerUnsafe) throw new Error('Executor cleanup is uncertain; chat inference remains fail-closed');
+              workerActive = true;
+              if (idle) clearTimeout(idle);
+              const selection = approvedSelection;
+              const attemptId = `chat_${randomUUID()}`;
+              try {
+                if (!selection) throw new Error('Configure a global executor before requesting chat inference');
+                if (!approvedGeneration) throw new Error('Chat authorization generation is unavailable');
+                const records = result.matches.map((item) => item.kind === 'project-section'
+                  ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`),
+                    evidenceState: `${item.verification ?? 'unverified'}; freshness ${item.freshness ?? 'unknown'}` }
+                  : { id: item.id, kind: item.kind, text: `${item.summary}\n${item.detailsExcerpt}`, citations: Array.isArray(item.citations)
+                    ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [],
+                    evidenceState: `caller-reported; coverage ${String((item.coverage as { status?: unknown } | undefined)?.status ?? 'unknown')}; freshness historical` });
+                const boundedRecords = records.map((record) => ({ ...record, text: redactExtractionText(record.text), citations: record.citations.map(redactExtractionText), evidenceState: redactExtractionText(record.evidenceState) }));
+                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, authorizationGeneration: approvedGeneration, attemptId,
+                  projectId: input.projectId, question: redactExtractionText(input.query), records: boundedRecords },
+                  () => closing || cancelled.has(id), (child, chatAttemptId) => {
+                    if (!child) return;
+                    if (!child.pid) throw new Error('Could not establish memory chat process identity');
+                    const startTime = linuxProcessIdentity(child.pid);
+                    if (!startTime) throw new Error('Could not establish memory chat process identity');
+                    writeFileSync(join(endpoint.root, '.memories-active-chat.json'), JSON.stringify({ pid: child.pid, startTime, attemptId: chatAttemptId }), { mode: 0o600, flag: 'wx' });
+                    activeChatRunner = child; activeChatRunnerStartTime = startTime; activeChatRunnerAttemptId = chatAttemptId;
+                  });
+                return { ...result, answer, message: 'Answer generated from the retrieved saved-memory records. This question and answer are not stored.' };
+              } finally {
+                let chatDrained = true;
+                const registryPath = join(endpoint.root, '.memories-active-chat.json');
+                let registeredAttempt: string | null = null;
+                try { registeredAttempt = readChatRunnerMetadata(registryPath)?.attemptId ?? null; }
+                catch { workerUnsafe = true; chatDrained = false; }
+                if (activeChatRunnerAttemptId && activeChatRunnerAttemptId !== attemptId) { workerUnsafe = true; chatDrained = false; }
+                if (registeredAttempt && registeredAttempt !== attemptId) { workerUnsafe = true; chatDrained = false; }
+                if (chatDrained && activeChatRunnerAttemptId === attemptId && !registeredAttempt) {
+                  try {
+                    if (!activeChatRunner?.pid || !activeChatRunnerStartTime) throw new Error('Active chat runner identity is unavailable for recovery metadata');
+                    writeFileSync(registryPath, JSON.stringify({ pid: activeChatRunner.pid, startTime: activeChatRunnerStartTime, attemptId }), { mode: 0o600, flag: 'wx' });
+                    registeredAttempt = attemptId;
+                  } catch { workerUnsafe = true; chatDrained = false; }
+                }
+                if (chatDrained && activeChatRunner?.pid && activeChatRunnerAttemptId === attemptId && linuxProcessGroupMembers(activeChatRunner.pid).length) {
+                  try { store.terminateOrphanRunner(activeChatRunner.pid, activeChatRunnerStartTime); }
+                  catch { workerUnsafe = true; chatDrained = false; }
+                }
+                if (chatDrained) {
+                  const failureFile = process.env.NODE_TEST_CONTEXT && process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE;
+                  if (failureFile && existsSync(failureFile)) {
+                    try {
+                      unlinkSync(failureFile);
+                      const artifact = join(endpoint.root, `.memories-extraction-${attemptId}`);
+                      mkdirSync(artifact, { mode: 0o700 });
+                      writeFileSync(join(artifact, 'synthetic-stale-output'), 'cleanup recovery fixture', { mode: 0o600 });
+                      throw new Error('Synthetic chat artifact cleanup failure');
+                    } catch { workerUnsafe = true; chatDrained = false; }
+                  } else {
+                    try { store.cleanupAttemptArtifacts(attemptId); } catch { workerUnsafe = true; chatDrained = false; }
+                  }
+                  if (chatDrained) {
+                    try {
+                      const finalRegistry = readChatRunnerMetadata(registryPath);
+                      if (finalRegistry?.attemptId === attemptId) unlinkSync(registryPath);
+                      else if (finalRegistry) throw new Error('Chat ownership metadata changed before cleanup completed');
+                    } catch { workerUnsafe = true; chatDrained = false; }
+                  }
+                }
+                workerActive = false;
+                if (chatDrained) { activeChatRunner = undefined; activeChatRunnerStartTime = null; activeChatRunnerAttemptId = null; }
+                queueExtractionWorker();
+              }
+            }
           }
         },
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
       if (revokeActiveExecutor || revokeRefreshProjectId || revokeRefreshAll) await stopActiveExecutorForConsentChange(revokeRefreshProjectId, revokeRefreshAll);
       if (revokeActiveExecutor) await stopActiveCheckpointExecutorForConsentChange();
+              if (revokeActiveChat) await drainActiveChatRunner();
       if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
@@ -533,6 +648,22 @@ async function runCore(root: string): Promise<void> {
 
   const interruptedPids = [...store.pendingAttemptPids(), ...store.knowledge.pendingRunners()];
   for (const runner of interruptedPids) store.terminateOrphanRunner(runner.pid, runner.startTime);
+  const chatRegistry = join(endpoint.root, '.memories-active-chat.json');
+  if (existsSync(chatRegistry)) {
+    try {
+      const runner = readChatRunnerMetadata(chatRegistry);
+      if (!runner) throw new Error('Chat ownership metadata disappeared during recovery');
+      store.terminateOrphanRunner(runner.pid, runner.startTime);
+      store.cleanupAttemptArtifacts(runner.attemptId);
+      const confirmed = readChatRunnerMetadata(chatRegistry);
+      if (confirmed?.attemptId !== runner.attemptId) throw new Error('Chat ownership metadata changed during recovery');
+      unlinkSync(chatRegistry);
+    } catch (error) {
+      try { owner.exec('ROLLBACK'); } catch { /* startup ownership transaction is released on close */ }
+      owner.close(); store.close();
+      throw new Error(`Memory chat process recovery is uncertain; refusing to start another worker: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const executorLock = new Database(join(endpoint.root, '.memories-executor-lock.sqlite'));
   executorLock.pragma('busy_timeout = 100');
   let executorLockHeld = false;
@@ -633,7 +764,7 @@ export class SharedCoreClient {
       const timer = setTimeout(() => {
         this.#settle(id, new Error('Shared core request timed out'));
         this.#sendCancel(id);
-      }, REQUEST_MS);
+      }, op === 'browser-chat' ? CHAT_REQUEST_MS : REQUEST_MS);
       const abort = signal ? () => {
         this.#sendCancel(id);
       } : undefined;
@@ -717,7 +848,7 @@ export class SharedCoreClient {
   }
 
   #spawnCore(root: string): ChildProcess {
-    const entrypoint = fileURLToPath(new URL('./cli.ts', import.meta.url));
+    const entrypoint = cliEntrypoint();
     const child = spawn(process.execPath, ['--experimental-strip-types', entrypoint, 'core', root], { detached: true, stdio: 'ignore', env: process.env });
     child.unref();
     child.on('error', () => undefined);

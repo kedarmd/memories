@@ -18,7 +18,7 @@ const mimeTypes: Record<string, string> = {
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 };
 
-type BrowserOperation = 'browser-projects' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search';
+type BrowserOperation = 'browser-projects' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search' | 'browser-review-resolve' | 'browser-chat';
 export type BrowserCore = Pick<SharedCoreClient, 'call'>;
 export type BrowserServer = {
   server: Server;
@@ -29,6 +29,7 @@ export type BrowserServer = {
 };
 
 function sendJson(response: ServerResponse, status: number, value: unknown): void {
+  if (response.destroyed || response.writableEnded) return;
   const body = Buffer.from(JSON.stringify(value));
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8', 'content-length': body.length,
@@ -62,9 +63,14 @@ function staticPath(urlPath: string, webRoot: string): string | null {
   return resolved;
 }
 
-async function routeApi(request: IncomingMessage, response: ServerResponse, core: BrowserCore): Promise<void> {
+async function routeApi(request: IncomingMessage, response: ServerResponse, core: BrowserCore, signal: AbortSignal): Promise<void> {
   const parsed = new URL(request.url ?? '/', 'http://127.0.0.1');
   const parts = parsed.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+  const scopedPost = parts.length === 4 && parts[0] === 'api' && parts[1] === 'projects' && ['reviews', 'chat'].includes(parts[3] ?? '');
+  if (request.method !== 'GET' && !(request.method === 'POST' && scopedPost)) {
+    sendJson(response, 405, { error: 'method_not_allowed' });
+    return;
+  }
   let result: unknown;
   let operation: BrowserOperation;
   let input: unknown;
@@ -89,12 +95,34 @@ async function routeApi(request: IncomingMessage, response: ServerResponse, core
   } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'search') {
     operation = 'browser-search';
     input = searchScope.parse({ projectId: parts[2], query: parsed.searchParams.get('q'), ...(parsed.searchParams.has('taskId') ? { taskId: parsed.searchParams.get('taskId') } : {}) });
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'reviews' && request.method === 'POST') {
+    operation = 'browser-review-resolve';
+    input = z.object({ projectId: id, reviewId: id, resolution: z.enum(['accept', 'dismiss']), rationale: z.string().trim().min(1).max(1000), reviewer: z.string().trim().min(1).max(120) })
+      .strict().refine((value) => value.projectId === parts[2], 'Review project does not match path scope').parse(await readBody(request));
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'chat' && request.method === 'POST') {
+    operation = 'browser-chat';
+    input = z.object({ projectId: id, query: z.string().trim().min(1).max(500), taskId: id.optional(), allowInference: z.boolean() })
+      .strict().refine((value) => value.projectId === parts[2], 'Chat project does not match path scope').parse(await readBody(request));
   } else {
+    if (request.method === 'POST') { sendJson(response, 405, { error: 'method_not_allowed' }); return; }
     sendJson(response, 404, { error: 'not_found' });
     return;
   }
-  result = await core.call(operation, input);
+  result = await core.call(operation, input, signal);
   sendJson(response, 200, { result });
+}
+
+async function readBody(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > 16_384) throw Object.assign(new Error('Request body is too large'), { code: 'body_too_large' });
+    chunks.push(buffer);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown; }
+  catch { throw new Error('Invalid JSON body'); }
 }
 
 export function createBrowserServer(core: BrowserCore, options: { webRoot?: string } = {}): BrowserServer {
@@ -111,17 +139,25 @@ export function createBrowserServer(core: BrowserCore, options: { webRoot?: stri
     let url: URL;
     try { url = new URL(rawUrl, origin); } catch { sendJson(response, 400, { error: 'invalid_url' }); return; }
     if (url.pathname.startsWith('/api/')) {
-      if (request.method !== 'GET') { sendJson(response, 405, { error: 'method_not_allowed' }); return; }
+      if (request.method !== 'GET' && request.method !== 'POST') { sendJson(response, 405, { error: 'method_not_allowed' }); return; }
       if ((request.headers.origin && request.headers.origin !== origin) || request.headers['sec-fetch-site'] === 'cross-site') {
         sendJson(response, 403, { error: 'origin_not_allowed' }); return;
       }
-      if (request.headers['content-length'] && request.headers['content-length'] !== '0' || request.headers['transfer-encoding']) {
+      if (request.method === 'GET' && (request.headers['content-length'] && request.headers['content-length'] !== '0' || request.headers['transfer-encoding'])) {
         sendJson(response, 413, { error: 'body_not_allowed' }); return;
+      }
+      if (request.method === 'POST' && (!/^application\/json(?:\s*;|$)/iu.test(request.headers['content-type'] ?? '') || Number(request.headers['content-length'] ?? 0) > 16_384)) {
+        sendJson(response, 413, { error: 'invalid_or_oversized_body' }); return;
       }
       if (!safeTokenMatch(request.headers.authorization?.replace(/^Bearer\s+/i, ''), token) || !/^Bearer\s+\S+$/i.test(request.headers.authorization ?? '')) {
         sendJson(response, 401, { error: 'unauthorized' }); return;
       }
-      void routeApi(request, response, core).catch((error: unknown) => {
+      const controller = new AbortController();
+      const abort = () => { if (!response.writableEnded) controller.abort(); };
+      request.once('aborted', abort);
+      response.once('close', abort);
+      void routeApi(request, response, core, controller.signal).catch((error: unknown) => {
+        if (response.destroyed || response.writableEnded) return;
         if (error instanceof z.ZodError) { sendJson(response, 400, { error: 'invalid_request' }); return; }
         if (error instanceof Error && /Unknown (project|task)/u.test(error.message)) { sendJson(response, 404, { error: 'not_found' }); return; }
         sendJson(response, 500, { error: 'internal_error' });

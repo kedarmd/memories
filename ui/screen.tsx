@@ -2,18 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
   AlertCircle, ArrowDownRight, BookOpenText, Check, ChevronRight, CircleHelp,
-  FileCode2, FolderKanban, HardDrive, History, Layers3, LockKeyhole, Search, Sparkles, X,
+  FileCode2, FolderKanban, HardDrive, History, Layers3, LockKeyhole, Search, Send, Sparkles, X,
 } from 'lucide-react';
-import { api, type Knowledge, type Page, type Project, type ProjectDetail, type ProjectSection, type RefreshActivity, type SearchResult, type Task, type TaskRecord } from './api.ts';
+import { api, apiPost, type ChatResult, type Knowledge, type Page, type Project, type ProjectDetail, type ProjectSection, type RefreshActivity, type SearchResult, type Task, type TaskRecord } from './api.ts';
 import { RequestGate } from './request-gate.ts';
 
-type View = 'overview' | 'knowledge' | 'tasks' | 'search' | 'activity';
+type View = 'overview' | 'knowledge' | 'tasks' | 'search' | 'activity' | 'chat';
 const categories = ['architecture', 'modules', 'conventions', 'integrations', 'business'];
 const categoryLabels: Record<string, string> = { architecture: 'Architecture', modules: 'Modules', conventions: 'Conventions', integrations: 'Integrations', business: 'Business logic' };
 const navigation: Array<{ id: View; label: string; icon: typeof FolderKanban }> = [
   { id: 'overview', label: 'Overview', icon: FolderKanban }, { id: 'knowledge', label: 'Knowledge', icon: BookOpenText },
   { id: 'search', label: 'Search', icon: Search }, { id: 'tasks', label: 'Tasks & checkpoints', icon: Layers3 },
-  { id: 'activity', label: 'Refresh activity', icon: History },
+  { id: 'activity', label: 'Refresh activity', icon: History }, { id: 'chat', label: 'Memory chat', icon: Sparkles },
 ];
 
 function formatDate(value?: string): string {
@@ -67,11 +67,50 @@ function RefreshEvidence({ job, compact = false }: { job: RefreshActivity; compa
   </div>;
 }
 
+type StoredReviewSnapshot = { commit: string; base: string | null; mode: string; coverage: string; notes: string[]; sections: Array<{
+  id: string; title?: string; category: string; markdown: string; citation: ProjectSection['citation']; citations?: NonNullable<ProjectSection['citations']>;
+}> };
+type StoredReviewProposal = { status: string; sections: Array<{ title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']> }>; observations: Array<{
+  proposalId: string; explanation: string; citations: NonNullable<ProjectSection['citations']>;
+}>; uncertainties: string[] };
+
+function parseStoredJson<T>(value: string | null): T | null {
+  if (!value) return null;
+  try { return JSON.parse(value) as T; } catch { return null; }
+}
+
+type ReviewCitation = ProjectSection['citation'] | NonNullable<ProjectSection['citations']>[number];
+function ReviewCitations({ citations }: { citations?: ReviewCitation[] }) {
+  if (!citations?.length) return <p className="small-meta">No source citations were recorded for this item.</p>;
+  return <div className="toolbar">{citations.map((source, index) => <Citation key={`${source.path}-${source.blob}-${index}`} source={source}/> )}</div>;
+}
+
+function ReviewEvidence({ snapshotText, proposalText }: { snapshotText: string | null; proposalText: string | null }) {
+  const snapshot = parseStoredJson<StoredReviewSnapshot>(snapshotText);
+  const proposal = parseStoredJson<StoredReviewProposal>(proposalText);
+  return <div className="review-evidence">
+    {snapshot && <details><summary>Previous evidence · {snapshot.sections.length} stored section{snapshot.sections.length === 1 ? '' : 's'}</summary>
+      <p className="small-meta">Observed commit {shortCommit(snapshot.commit)}{snapshot.base ? ` from ${shortCommit(snapshot.base)}` : ' · initial snapshot'} · {snapshot.mode} scan · {snapshot.coverage} coverage. This is a saved scan snapshot; current repository files are not read here.</p>
+      {snapshot.notes.map((note, index) => <p className="small-meta" key={`snapshot-note-${index}`}>{note}</p>)}
+      {snapshot.sections.map((section) => <article className="result-card" key={section.id}><h3 className="result-title">{section.title ?? section.id} <span className="small-meta">· {section.category}</span></h3><p className="result-text">{section.markdown}</p><ReviewCitations citations={section.citations ?? [section.citation]}/></article>)}
+    </details>}
+    {proposal && <details><summary>Proposed evidence · {proposal.status} · not yet published</summary>
+      <p className="small-meta">This proposal is unverified. Check each source reference and uncertainty before deciding; citation presence does not prove a claim.</p>
+      {proposal.sections.map((section, index) => <article className="result-card" key={`${section.category}-${section.title}-${index}`}><h3 className="result-title">{section.title} <span className="small-meta">· {section.category}</span></h3><p className="result-text">{section.markdown}</p><ReviewCitations citations={section.citations}/></article>)}
+      {proposal.observations.map((observation) => <article className="result-card" key={observation.proposalId}><h3 className="result-title">Reconciliation note · {observation.proposalId}</h3><p className="result-text">{observation.explanation}</p><ReviewCitations citations={observation.citations}/></article>)}
+      {proposal.uncertainties.map((uncertainty, index) => <p className="callout" key={`proposal-uncertainty-${index}`}><CircleHelp size={13}/><span>{uncertainty}</span></p>)}
+    </details>}
+    {!snapshot && !proposal && <p className="small-meta">No parseable evidence snapshot or proposal is available. Resolution is still explicit and requires your rationale.</p>}
+  </div>;
+}
+
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectPage, setProjectPage] = useState<Page<Project> | null>(null);
   const [projectId, setProjectId] = useState(() => window.sessionStorage.getItem('memories-ui-project') ?? '');
   const requestGate = useRef(new RequestGate(projectId));
+  const chatAbort = useRef<AbortController | null>(null);
+  const reviewAbort = useRef<AbortController | null>(null);
   const [view, setView] = useState<View>('overview');
   const [knowledge, setKnowledge] = useState<Knowledge | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -84,6 +123,12 @@ export function App() {
   const [searchResults, setSearchResults] = useState<SearchResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [chatQuestion, setChatQuestion] = useState('');
+  const [chatTaskId, setChatTaskId] = useState('');
+  const [chatConsent, setChatConsent] = useState(false);
+  const [chatResult, setChatResult] = useState<ChatResult | null>(null);
+  const [reviewRationales, setReviewRationales] = useState<Record<string, string>>({});
+  const [reviewerName, setReviewerName] = useState('');
 
   const project = useMemo(() => projects.find((item) => item.id === projectId) ?? null, [projectId, projects]);
   const selectedSectionRecord = knowledge?.section ?? null;
@@ -186,9 +231,12 @@ export function App() {
 
   const chooseProject = (id: string) => {
     if (id === projectId) return;
+    chatAbort.current?.abort(); chatAbort.current = null;
+    reviewAbort.current?.abort(); reviewAbort.current = null;
     requestGate.current.selectProject(id);
     setProjectId(id); window.sessionStorage.setItem('memories-ui-project', id);
-    setSelectedTaskId(''); setTaskRecord(null); setSearchResults(null); setKnowledge(null); setTasks([]); setTaskPage(null); setTaskFilter(''); setError(''); setLoading(false);
+    setSelectedTaskId(''); setTaskRecord(null); setSearchResults(null); setKnowledge(null); setTasks([]); setTaskPage(null); setTaskFilter(''); setChatResult(null);
+    setChatQuestion(''); setChatTaskId(''); setChatConsent(false); setReviewRationales({}); setReviewerName(''); setError(''); setLoading(false);
   };
   const chooseSection = (id: string) => {
     setKnowledge((value) => value ? { ...value, section: null } : value);
@@ -325,16 +373,90 @@ export function App() {
     </>}
   </>;
 
+  const resolveReview = async (reviewId: string, resolution: 'accept' | 'dismiss') => {
+    if (!projectId) return;
+    const rationale = reviewRationales[reviewId]?.trim();
+    const reviewer = reviewerName.trim();
+    if (!rationale || !reviewer) { setError('Add your name and a review rationale before resolving this item.'); return; }
+    const requestedProjectId = projectId;
+    const isCurrent = requestGate.current.begin('review-resolution');
+    reviewAbort.current?.abort();
+    const controller = new AbortController();
+    reviewAbort.current = controller;
+    setError(''); setLoading(true);
+    try {
+      await apiPost(`/projects/${encodeURIComponent(requestedProjectId)}/reviews`, { projectId: requestedProjectId, reviewId, resolution, rationale, reviewer }, controller.signal);
+      if (!isCurrent() || projectId !== requestedProjectId) return;
+      await refreshProject();
+    } catch (cause) { if (isCurrent() && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not resolve this review item.'); }
+    finally { if (isCurrent()) setLoading(false); if (reviewAbort.current === controller) reviewAbort.current = null; }
+  };
+  const submitChat = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!projectId || !chatQuestion.trim()) return;
+    const requestedProjectId = projectId;
+    const isCurrent = requestGate.current.begin('chat');
+    const allowInference = chatConsent;
+    chatAbort.current?.abort();
+    const controller = new AbortController();
+    chatAbort.current = controller;
+    setChatConsent(false);
+    setLoading(true); setError(''); setChatResult(null);
+    try {
+      const result = await apiPost<ChatResult>(`/projects/${encodeURIComponent(requestedProjectId)}/chat`, { projectId: requestedProjectId, query: chatQuestion.trim(), ...(chatTaskId ? { taskId: chatTaskId } : {}), allowInference }, controller.signal);
+      if (isCurrent() && projectId === requestedProjectId && result.projectId === requestedProjectId) setChatResult(result);
+    }
+    catch (cause) { if (isCurrent() && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not search saved memories.'); }
+    finally { if (chatAbort.current === controller) { chatAbort.current = null; if (isCurrent()) setLoading(false); } }
+  };
+
   const renderActivity = () => <>
-    <div className="heading-row"><div><div className="eyebrow">Saved job history</div><h1>Refresh activity</h1><p className="subtitle">Inspect refresh attempts and review status. This view does not start, retry, or resolve any job.</p></div></div>
+    <div className="heading-row"><div><div className="eyebrow">Saved job history</div><h1>Refresh activity</h1><p className="subtitle">Inspect refresh attempts and resolve ambiguous changes using the saved evidence.</p></div></div>
     {!knowledge || (!knowledge.jobs.length && !knowledge.reviews.length) ? <section className="panel"><EmptyState title="No refresh activity">Explicit refresh requests and review records will appear here.</EmptyState></section> : <div className="activity-list">
       {knowledge.jobCount > knowledge.jobs.length && <p className="small-meta">Showing the {knowledge.jobs.length} most recent of {knowledge.jobCount} refresh jobs.</p>}
       {knowledge.jobs.map((job) => <article className="activity-card" key={job.id}><div className="task-top"><div><div className="task-title">Refresh at {shortCommit(job.commitId)}</div><p className="small-meta zero-bottom">Job {job.id} · {formatDate(job.createdAt)}</p></div><span className={stateTone(job.status)}>{humanState(job.status)}</span></div>{job.error && <div className="callout space-top"><AlertCircle size={13}/><span>{job.error}</span></div>}<RefreshEvidence job={job}/></article>)}
-      {knowledge.reviews.map((review) => <article className="activity-card" key={review.id}><div className="task-top"><div><div className="task-title">Review required</div><p className="small-meta zero-bottom">{review.reason}</p></div><span className={stateTone(review.resolution ? 'completed' : 'review-required')}>{review.resolution ? 'resolved' : 'open'}</span></div><p className="footer-note">Resolution is available through the explicit Memories review workflow.</p></article>)}
+      {knowledge.reviews.map((review) => <article className="activity-card" key={review.id}><div className="task-top"><div><div className="task-title">Review required</div><p className="small-meta zero-bottom">{review.reason}</p></div><span className={stateTone(review.resolution ? 'completed' : 'review-required')}>{review.resolution ?? 'open'}</span></div>
+        <div className="task-meta"><span>Job {review.id}</span><span>Commit {shortCommit(review.commitId)}</span><span>{review.status}</span></div>
+        <ReviewEvidence snapshotText={review.snapshot} proposalText={review.providerProposal}/>
+        {review.resolution ? <p className="footer-note">{review.rationale} {review.reviewer ? `— ${review.reviewer}` : ''}</p> : <>
+          <p className="footer-note">Review the saved source snapshot and proposed changes. A citation records its source and version; it does not prove the proposal is correct or current.</p>
+          <label className="chat-label" htmlFor={`reviewer-${review.id}`}>Reviewer name</label>
+          <input id={`reviewer-${review.id}`} className="chat-input" value={reviewerName} onChange={(event) => setReviewerName(event.target.value)} maxLength={120} autoComplete="name"/>
+          <label className="chat-label" htmlFor={`review-${review.id}`}>Decision rationale</label>
+          <textarea id={`review-${review.id}`} className="chat-input" value={reviewRationales[review.id] ?? ''} onChange={(event) => setReviewRationales((current) => ({ ...current, [review.id]: event.target.value }))} maxLength={1000} rows={3}/>
+          <div className="review-actions"><button className="button" type="button" disabled={loading || !reviewerName.trim() || !reviewRationales[review.id]?.trim()} onClick={() => void resolveReview(review.id, 'accept')}>Accept evidence</button><button className="button secondary" type="button" disabled={loading || !reviewerName.trim() || !reviewRationales[review.id]?.trim()} onClick={() => void resolveReview(review.id, 'dismiss')}>Dismiss</button></div>
+        </>}
+      </article>)}
     </div>}
   </>;
 
-  const body = view === 'overview' ? renderOverview() : view === 'knowledge' ? renderKnowledge() : view === 'tasks' ? renderTasks() : view === 'search' ? renderSearch() : renderActivity();
+  const renderChat = () => <>
+    <div className="heading-row"><div><div className="eyebrow">Temporary · project scoped</div><h1>Memory chat</h1><p className="subtitle">Ask about saved project knowledge and task history. Chat searches stored records only; it never reads repository files or starts a refresh.</p></div></div>
+    <section className="panel panel-pad">
+      <form className="chat-form" onSubmit={(event) => void submitChat(event)}>
+        <label className="chat-label" htmlFor="chat-task">Include task history</label><select id="chat-task" className="select" value={chatTaskId} onChange={(event) => setChatTaskId(event.target.value)}><option value="">Project knowledge only</option>{tasks.map((task) => <option key={task.id} value={task.id}>{task.objective}</option>)}</select>
+        {taskPage?.hasMore && <button className="button secondary" type="button" onClick={() => void loadMoreTasks()}>Load more tasks</button>}
+        <label className="chat-label" htmlFor="chat-question">Question</label><textarea id="chat-question" className="chat-input" value={chatQuestion} onChange={(event) => setChatQuestion(event.target.value)} maxLength={500} rows={3} placeholder="Ask about saved project knowledge…"/>
+        <label className="consent-check"><input type="checkbox" checked={chatConsent} onChange={(event) => setChatConsent(event.target.checked)}/><span>For this question only, send retrieved memory snippets to the configured Codex executor to synthesize an answer. Provider processing may send this data outside this machine.</span></label>
+        <div className="review-actions"><button className="button" type="submit" disabled={loading || !chatQuestion.trim()}><Send size={13}/>{chatConsent ? 'Ask with one-time inference' : 'Search saved memories'}</button>{chatAbort.current && <button className="button secondary" type="button" onClick={() => chatAbort.current?.abort()}>Cancel question</button>}</div>
+      </form>
+    </section>
+    {chatResult && <section className="panel panel-pad chat-response" aria-live="polite"><div className="eyebrow">{chatResult.answer ? 'Generated from saved memory' : 'Saved-memory matches'}</div>
+      {chatResult.answer ? <><div className="article-body"><Markdown>{chatResult.answer.answer}</Markdown></div>{chatResult.answer.uncertainty && <div className="callout"><CircleHelp size={13}/><span>{chatResult.answer.uncertainty}</span></div>}
+        {chatResult.answer.citedRecordIds.length > 0 && <div className="search-results">{chatResult.matches.filter((item) => chatResult.answer?.citedRecordIds.includes(item.id)).map((item) => <article className="result-card" key={item.id}>
+          <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
+          <p className="result-text">{item.kind === 'project-section' ? item.markdown : item.detailsExcerpt}</p>
+          <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : <><span className="badge amber">Caller-reported · unverified</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`}>{citation.reference}</span>)}</>}</div>
+        </article>)}</div>}
+      </> : <><p className="small-meta">{chatResult.message}</p>{chatResult.matches.length ? <div className="search-results">{chatResult.matches.map((item) => <article className="result-card" key={`${item.kind}-${item.id}`}>
+        <div className="result-top"><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2><span className="small-meta">{item.kind} · {item.id}</span></div>
+        <p className="result-text">{item.kind === 'project-section' ? item.markdown : item.detailsExcerpt}</p>
+        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></> : <><span className="badge amber">Caller-reported · unverified</span><span className="small-meta">Coverage {item.coverage.status} · {humanState(item.freshness)}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}</div>
+      </article>)}</div> : <EmptyState title="No matching saved memories">Try another query or refresh project knowledge explicitly.</EmptyState>}</>}
+    </section>}
+  </>;
+
+  const body = view === 'overview' ? renderOverview() : view === 'knowledge' ? renderKnowledge() : view === 'tasks' ? renderTasks() : view === 'search' ? renderSearch() : view === 'chat' ? renderChat() : renderActivity();
 
   return <div className="app-shell">
     <aside className="sidebar">

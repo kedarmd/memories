@@ -97,7 +97,9 @@ test('explicit MCP refresh, continuation, incremental reconciliation and durable
   const before = await call('knowledge_inspect', scope) as { verifiedCommit: string; reviews: unknown[] };
   assert.equal(before.verifiedCommit, second);
   assert.equal(before.reviews.length, 1);
-  await call('knowledge_review', { ...scope, reviewId: conflict.jobId, resolution: 'accept', rationale: 'Fixture owner reviewed the changed primary branch.' });
+  await call('knowledge_review', { ...scope, reviewId: conflict.jobId, resolution: 'accept', rationale: 'Fixture owner reviewed the changed primary branch.', reviewer: 'Fixture owner' });
+  assert.equal(((await call('knowledge_inspect', scope) as { reviews: Array<{ reviewer: string | null }> }).reviews)
+    .find((item) => item.reviewer === 'Fixture owner')?.reviewer, 'Fixture owner');
   assert.equal((await call('knowledge_inspect', scope) as { verifiedCommit: string }).verifiedCommit, divergent);
 });
 

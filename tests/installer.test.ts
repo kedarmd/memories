@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync,
+  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync,
   statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'jsonc-parser';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { MemoriesStore } from '../src/storage.ts';
 
 const skills = ['memories-start', 'memories-save', 'memories-compact', 'memories-resume', 'memories-refresh'];
 
@@ -302,5 +305,74 @@ test('pre-existing exact integrations remain user-owned and installed commands s
   assert.equal(uninstall.status, 0, uninstall.stderr);
   assert.deepEqual(parse(readFileSync(ocConfig, 'utf8')).mcp.memories, mcpEntry);
   assert.deepEqual(JSON.parse(readFileSync(hooks, 'utf8')).hooks.Stop[0], hookEntry);
+  assert.ok(existsSync(join(data, 'memories.sqlite')));
+});
+
+test('checkout-to-package transition preserves the custom database and rewrites owned harness paths exactly once', async (t) => {
+  const { home, codex, data, installRoot, run, write } = fixture(t);
+  const codexConfig = join(codex, 'config.toml');
+  const hooksPath = join(codex, 'hooks.json');
+  const unrelated = { hooks: [{ type: 'command', command: 'unrelated-hook' }] };
+  write(codexConfig, '# user setting\nmodel = "keep-this"\n');
+  write(hooksPath, JSON.stringify({ hooks: { Stop: [unrelated] } }));
+  const oldInstall = run('install', 'all', '--capture', '--data-dir', data, '--apply');
+  assert.equal(oldInstall.status, 0, oldInstall.stderr);
+
+  const history = new MemoriesStore(data);
+  history.registerProject({ id: 'upgrade-project', name: 'Upgrade fixture' });
+  history.createTask({ projectId: 'upgrade-project', id: 'upgrade-task', objective: 'Retain across package transition' });
+  history.close();
+  const capturedByCodex = spawnSync(join(home, '.local/bin/memories'), ['checkpoint-save'], { env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, '.config') }, input: JSON.stringify({
+    projectId: 'upgrade-project', taskId: 'upgrade-task', dedupeKey: 'upgrade-history', summary: 'Previous checkout history', details: 'The custom root contains this saved checkpoint.',
+    sessionAgent: 'codex', sessionId: 'upgrade-session', workspace: installRoot, coverage: { status: 'partial' }, sources: [],
+  }), encoding: 'utf8' });
+  assert.equal(capturedByCodex.status, 0, capturedByCodex.stderr);
+
+  const oldUninstall = run('uninstall', '--apply');
+  assert.equal(oldUninstall.status, 0, oldUninstall.stderr);
+  assert.equal(readFileSync(codexConfig, 'utf8'), '# user setting\nmodel = "keep-this"\n');
+  assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')), { hooks: { Stop: [unrelated] } });
+  assert.ok(existsSync(join(data, 'memories.sqlite')), 'old installer uninstalls integrations without deleting checkpoint history');
+
+  // Model the new global package being installed by npm at a different absolute path.
+  const packageRoot = join(installRoot, 'global-package');
+  for (const directory of ['bin', 'src', 'skills', 'adapters', 'drizzle']) cpSync(join(installRoot, directory), join(packageRoot, directory), { recursive: true });
+  symlinkSync(resolve(import.meta.dirname, '../node_modules'), join(packageRoot, 'node_modules'), 'dir');
+  const packageLauncher = join(packageRoot, 'bin/memories');
+  const globalLauncher = join(home, '.local/bin/memories');
+  symlinkSync(relative(dirname(globalLauncher), packageLauncher), globalLauncher);
+  const packageEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, CODEX_HOME: codex, XDG_CONFIG_HOME: join(home, '.config') };
+  const installPackage = spawnSync(packageLauncher, ['install', 'all', '--capture', '--data-dir', data, '--apply'], { env: packageEnv, encoding: 'utf8' });
+  assert.equal(installPackage.status, 0, installPackage.stderr);
+  const managedConfig = readFileSync(codexConfig, 'utf8');
+  assert.match(managedConfig, new RegExp(packageLauncher.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(managedConfig, /keep-this/u);
+  const hooks = JSON.parse(readFileSync(hooksPath, 'utf8')) as { hooks: { Stop: unknown[] } };
+  assert.equal(hooks.hooks.Stop.length, 2);
+  assert.deepEqual(hooks.hooks.Stop[0], unrelated);
+
+  const globalRead = spawnSync(globalLauncher, ['task-load'], { env: packageEnv, input: JSON.stringify({ projectId: 'upgrade-project', taskId: 'upgrade-task' }), encoding: 'utf8' });
+  assert.equal(globalRead.status, 0, globalRead.stderr);
+  assert.match(globalRead.stdout, /Previous checkout history/u, 'global CLI resolves the installer state stored in the canonical home bin directory');
+
+  const opencodeConfig = parse(readFileSync(join(home, '.config/opencode/opencode.json'), 'utf8')) as { mcp: { memories: { type: string; command: string[] } } };
+  assert.equal(opencodeConfig.mcp.memories.type, 'local');
+  assert.deepEqual(opencodeConfig.mcp.memories.command, [packageLauncher, 'mcp', '--data-dir', data]);
+  const mcp = new Client({ name: 'opencode-continuation-fixture', version: '1.0.0' });
+  const transport = new StdioClientTransport({ command: opencodeConfig.mcp.memories.command[0]!, args: opencodeConfig.mcp.memories.command.slice(1), stderr: 'pipe', env: packageEnv });
+  await mcp.connect(transport);
+  try {
+    const loaded = await mcp.callTool({ name: 'task_load', arguments: { projectId: 'upgrade-project', taskId: 'upgrade-task' } });
+    assert.equal(loaded.isError, undefined);
+    assert.match(JSON.stringify(loaded.structuredContent), /Previous checkout history/u, 'the packaged OpenCode MCP harness resumes checkpoint history saved through the previous Codex checkout CLI');
+    assert.match(JSON.stringify(loaded.structuredContent), /codex/u, 'the resumed packet preserves its originating agent attribution');
+  } finally { await mcp.close(); }
+
+  const reinstall = spawnSync(packageLauncher, ['install', 'all', '--capture', '--data-dir', data, '--apply'], { env: packageEnv, encoding: 'utf8' });
+  assert.equal(reinstall.status, 0, reinstall.stderr);
+  assert.equal((JSON.parse(readFileSync(hooksPath, 'utf8')) as { hooks: { Stop: unknown[] } }).hooks.Stop.length, 2);
+  const disable = spawnSync(packageLauncher, ['disable', 'all', '--capture', '--apply'], { env: packageEnv, encoding: 'utf8' });
+  assert.equal(disable.status, 0, disable.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')), { hooks: { Stop: [unrelated] } });
   assert.ok(existsSync(join(data, 'memories.sqlite')));
 });
