@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
+import Database from 'better-sqlite3';
 import { MemoriesStore } from '../src/storage.ts';
 import { createBrowserServer, listenBrowser, type BrowserCore } from '../src/web-server.ts';
 
@@ -171,4 +172,74 @@ test('browser project and task listings are paged with explicit totals', (t) => 
   assert.equal(tasks.hasMore, true);
   assert.equal(store.listTasks({ projectId: 'paged', offset: 100, limit: 50 }).items.length, 5);
   assert.throws(() => store.listTasks({ projectId: 'paged', offset: 0, limit: 101 }));
+});
+
+test('stored browser projections preserve refresh attempts, scoped coverage, review citations, and task status', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-browser-evidence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new MemoriesStore(join(root, 'data'));
+  t.after(() => store.close());
+  store.registerProject({ id: 'evidence', name: 'Evidence fixture', gitRoot: root });
+  store.knowledge.configure({ projectId: 'evidence', branch: 'main' });
+  store.createTask({ projectId: 'evidence', id: 'task-evidence', objective: 'Trace invoice handling' });
+  store.saveCheckpoint({ projectId: 'evidence', taskId: 'task-evidence', dedupeKey: 'evidence-cp',
+    summary: 'Invoice handling decision', details: 'Invoice processing uses the ledger reconciliation path.',
+    sessionAgent: 'fixture-agent', workspace: root, coverage: { status: 'partial', notes: 'One flow only.' },
+    sources: [{ reference: 'src/ledger.ts', kind: 'file', note: 'Caller-reported source.' }] });
+  const db = new Database(store.databasePath);
+  try {
+    db.prepare("UPDATE knowledge_projects SET verified_branch='main',verified_commit='commit-main'").run();
+    const citations = [
+      { path: 'src/billing.ts', blob: 'a'.repeat(40), commit: 'commit-old', startLine: 3, endLine: 8 },
+      { path: 'src/invoice.ts', blob: 'b'.repeat(40), commit: 'commit-old', startLine: 12, endLine: 15 },
+    ];
+    db.prepare(`INSERT INTO knowledge_sections(project_id,id,category,markdown,citation,review_evidence) VALUES(?,?,?,?,?,?)`).run(
+      'evidence', 'reviewed-billing', 'business', '### Billing\n\nReviewed billing behavior.', JSON.stringify(citations[0]),
+      JSON.stringify({ method: 'human-review', reviewer: 'Fixture reviewer', rationale: 'Compared both source ranges.', jobId: 'review-job', citations }),
+    );
+    db.prepare(`INSERT INTO knowledge_sections(project_id,id,category,markdown,citation) VALUES(?,?,?,?,?)`).run(
+      'evidence', 'current-billing', 'modules', '### Current billing\n\nStored current section.',
+      JSON.stringify({ path: 'src/current.ts', blob: 'c'.repeat(40), commit: 'commit-main' }),
+    );
+    const addRefresh = (id: string, status: string, snapshot: unknown, attemptStatus: string, sourceScope: string | null, error: string | null) => {
+      db.prepare(`INSERT INTO refresh_jobs(id,project_id,branch,revision,commit_id,status,attempts,snapshot,error,created_at,provider_consent,source_scope)
+        VALUES(?, 'evidence','main',1,'commit-main',?,1,?,?,?, ?,?)`).run(id, status, JSON.stringify(snapshot), error, `2026-12-05T00:00:0${id.endsWith('1') ? '1' : id.endsWith('2') ? '2' : '3'}.000Z`, id === 'job-1' ? 'consent-v1' : null, sourceScope);
+      db.prepare('INSERT INTO refresh_attempts(job_id,ordinal,status,started_at,finished_at,error) VALUES(?,1,?,?,?,?)')
+        .run(id, attemptStatus, '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:01.000Z', error);
+    };
+    addRefresh('job-1', 'completed', { mode: 'incremental', coverage: 'partial', notes: ['Only the selected path was analyzed.'] }, 'completed', JSON.stringify(['src/billing.ts']), null);
+    addRefresh('job-2', 'failed', null, 'failed', null, 'Fixture attempt failed.');
+    addRefresh('job-3', 'review-required', { mode: 'initial', coverage: 'partial', notes: ['A primary-ref conflict requires owner review.'] }, 'review-required', null, 'Primary ref moved.');
+    db.prepare("UPDATE knowledge_projects SET branch='trunk'").run();
+  } finally { db.close(); }
+
+  const knowledge = store.knowledge.inspectStored({ projectId: 'evidence', sectionId: 'reviewed-billing' }) as {
+    branch: string; verifiedBranch: string; section: { freshness: string; citations: Array<{ path: string; startLine: number; endLine: number }>; reviewEvidence: { reviewer: string; rationale: string } };
+    sections: Array<{ freshness: string }>;
+    jobs: Array<{ id: string; status: string; sourceScope: string[] | null; evidence: { coverage: string } | null; attempts: Array<{ status: string; error: string | null }> }>;
+  };
+  assert.equal(knowledge.branch, 'trunk');
+  assert.equal(knowledge.verifiedBranch, 'main');
+  assert.equal(knowledge.section.freshness, 'primary-branch-changed');
+  assert.equal(knowledge.sections.find(({ freshness }) => freshness)?.freshness, 'primary-branch-changed');
+  const currentSection = store.knowledge.inspectStored({ projectId: 'evidence', sectionId: 'current-billing' }) as { section: { freshness: string } };
+  assert.equal(currentSection.section.freshness, 'primary-branch-changed');
+  assert.equal(knowledge.section.citations.length, 2);
+  assert.deepEqual(knowledge.section.citations.map(({ path, startLine, endLine }) => [path, startLine, endLine]), [
+    ['src/billing.ts', 3, 8], ['src/invoice.ts', 12, 15],
+  ]);
+  assert.equal(knowledge.section.reviewEvidence.reviewer, 'Fixture reviewer');
+  assert.equal(knowledge.section.reviewEvidence.rationale, 'Compared both source ranges.');
+  assert.deepEqual(knowledge.jobs.map(({ status }) => status), ['review-required', 'failed', 'completed']);
+  const completed = knowledge.jobs.find(({ id }) => id === 'job-1');
+  assert.equal(completed?.evidence?.coverage, 'partial');
+  assert.deepEqual(completed?.sourceScope, ['src/billing.ts']);
+  assert.equal(knowledge.jobs.find(({ id }) => id === 'job-2')?.attempts[0]?.error, 'Fixture attempt failed.');
+  assert.equal(knowledge.jobs.find(({ id }) => id === 'job-3')?.attempts[0]?.status, 'review-required');
+  const search = store.knowledge.searchStored({ projectId: 'evidence', taskId: 'task-evidence', query: 'invoice processing ledger' }) as {
+    matches: Array<{ kind: string; status?: string; citations?: Array<{ reference: string; verification: string }> }>;
+  };
+  const taskHit = search.matches.find(({ kind }) => kind === 'task-checkpoint');
+  assert.equal(taskHit?.status, 'saved');
+  assert.deepEqual(taskHit?.citations?.map(({ reference, verification }) => [reference, verification]), [['src/ledger.ts', 'unverified']]);
 });

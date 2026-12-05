@@ -34,7 +34,7 @@ npm run build
 npm run memories -- ui
 ```
 
-The CLI prints a one-time local URL. Keep that terminal open while browsing; press Ctrl+C to stop. The explorer binds to `127.0.0.1`, uses a temporary session token, and only exposes bounded read/search routes to the browser. It reads saved project knowledge, task history, and refresh status without checking Git, starting refresh work, calling a model, changing consent, or resolving review items. Search uses local FTS5 and returns citations and freshness labels with each result.
+The CLI prints a fresh local URL with a per-process bearer token. The token is reusable while that server process is running; the browser moves it from the URL fragment into session storage. Keep the terminal open while browsing; press Ctrl+C to stop. The explorer binds to `127.0.0.1` and exposes only bounded read/search routes. Browser requests read saved project knowledge, task history, and refresh status without checking Git, enqueueing refresh work, calling a model, changing consent, or resolving review items. Starting Memories can still resume work that was already authorized and queued through the normal worker lifecycle. Search uses local FTS5 and returns citations and freshness labels with each result.
 
 ## Constraints
 

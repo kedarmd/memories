@@ -61,9 +61,18 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'observed' }).matches, []);
     assert.throws(() => searchKnowledge(db, { ...request, taskId: 'private' }), /scope/);
     addSection('mine', 'reviewed', 'Invoice settlement window.');
-    db.prepare("UPDATE knowledge_sections SET review_evidence=? WHERE id='reviewed'").run('{"method":"human-review"}');
+    const reviewEvidence = { method: 'human-review', reviewer: 'Fixture owner', rationale: 'Checked both source ranges.', jobId: 'review-job', citations: [
+      { path: 'src/invoice.ts', blob: 'a'.repeat(40), commit: 'pinned', startLine: 4, endLine: 7 },
+      { path: 'src/ledger.ts', blob: 'b'.repeat(40), commit: 'pinned', startLine: 20, endLine: 24 },
+    ] };
+    db.prepare("UPDATE knowledge_sections SET review_evidence=? WHERE id='reviewed'").run(JSON.stringify(reviewEvidence));
     const reviewedQuery = { projectId: 'mine', query: 'invoice window' };
     assert.equal(searchKnowledge(db, reviewedQuery, 'pinned').matches[0]?.verification, 'human-review');
+    const reviewedHit = searchKnowledge(db, reviewedQuery, 'pinned').matches[0];
+    assert.equal(reviewedHit?.kind === 'project-section' && reviewedHit.reviewEvidence?.reviewer, 'Fixture owner');
+    assert.deepEqual(reviewedHit?.kind === 'project-section' && reviewedHit.citations?.map(({ path, startLine, endLine }) => [path, startLine, endLine]), [
+      ['src/invoice.ts', 4, 7], ['src/ledger.ts', 20, 24],
+    ]);
     const movedReviewed = searchKnowledge(db, reviewedQuery, 'moved').matches[0];
     assert.equal(movedReviewed?.verification, 'human-review');
     assert.equal(movedReviewed?.kind === 'project-section' && movedReviewed.freshness, 'primary-ref-moved');

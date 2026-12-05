@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
   AlertCircle, ArrowDownRight, BookOpenText, Check, ChevronRight, CircleHelp,
   FileCode2, FolderKanban, HardDrive, History, Layers3, LockKeyhole, Search, Sparkles, X,
 } from 'lucide-react';
-import { api, type Knowledge, type Page, type Project, type ProjectDetail, type ProjectSection, type SearchResult, type Task, type TaskRecord } from './api.ts';
+import { api, type Knowledge, type Page, type Project, type ProjectDetail, type ProjectSection, type RefreshActivity, type SearchResult, type Task, type TaskRecord } from './api.ts';
+import { RequestGate } from './request-gate.ts';
 
 type View = 'overview' | 'knowledge' | 'tasks' | 'search' | 'activity';
 const categories = ['architecture', 'modules', 'conventions', 'integrations', 'business'];
@@ -44,13 +45,33 @@ function EmptyState({ title, children, icon: Icon = CircleHelp }: { title: strin
 }
 
 function Citation({ source }: { source: ProjectSection['citation'] }) {
-  return <span className="citation" title={`${source.path} · ${source.commit}`}><FileCode2 size={12} aria-hidden="true"/><span>{source.path}</span><span aria-hidden="true">·</span><span>{shortCommit(source.commit)}</span></span>;
+  const range = 'startLine' in source && 'endLine' in source ? `:${String(source.startLine)}-${String(source.endLine)}` : '';
+  return <span className="citation" title={`${source.path}${range} · ${source.commit} · ${source.blob}`}><FileCode2 size={12} aria-hidden="true"/><span>{source.path}{range}</span><span aria-hidden="true">·</span><span>{shortCommit(source.commit)}</span></span>;
+}
+
+function ReviewAttribution({ evidence }: { evidence: NonNullable<ProjectSection['reviewEvidence']> }) {
+  return <div className="callout"><Check size={13}/><span>Reviewed by {evidence.reviewer}. {evidence.rationale} <span className="small-meta">Review job {evidence.jobId}</span></span></div>;
+}
+
+function RefreshEvidence({ job, compact = false }: { job: RefreshActivity; compact?: boolean }) {
+  return <div className="refresh-evidence">
+    <div className="task-meta"><span>{job.mode === 'provider' ? 'Provider refresh' : 'Local refresh'}</span>
+      {job.evidence ? <span>Recorded evidence coverage: {job.evidence.coverage}</span> : <span>No evidence snapshot recorded</span>}
+      {job.sourceScope ? <span>Scoped to {job.sourceScope.length} selected source path{job.sourceScope.length === 1 ? '' : 's'}</span> : <span>No explicit path scope recorded</span>}
+    </div>
+    {!compact && job.sourceScope && <details><summary>Selected source paths ({job.sourceScope.length})</summary><ul>{job.sourceScope.map((path) => <li key={path}><code>{path}</code></li>)}</ul></details>}
+    {!compact && job.evidence?.notes.map((note, index) => <p className="small-meta" key={`${job.id}-note-${index}`}>{note}</p>)}
+    {job.attempts.length ? <div className="attempt-list"><strong>{job.attempts.length} recorded attempt{job.attempts.length === 1 ? '' : 's'}</strong>
+      {job.attempts.map((attempt) => <div className="attempt-row" key={`${job.id}-${attempt.ordinal}`}><span className={stateTone(attempt.status)}>{humanState(attempt.status)}</span><span>Attempt {attempt.ordinal} · {formatDate(attempt.startedAt)}</span>{attempt.error && <span>{attempt.error}</span>}</div>)}
+    </div> : <p className="small-meta">No attempt record is available for this job.</p>}
+  </div>;
 }
 
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectPage, setProjectPage] = useState<Page<Project> | null>(null);
   const [projectId, setProjectId] = useState(() => window.sessionStorage.getItem('memories-ui-project') ?? '');
+  const requestGate = useRef(new RequestGate(projectId));
   const [view, setView] = useState<View>('overview');
   const [knowledge, setKnowledge] = useState<Knowledge | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -68,43 +89,52 @@ export function App() {
   const selectedSectionRecord = knowledge?.section ?? null;
 
   const loadProjects = useCallback(async () => {
+    const isCurrent = requestGate.current.begin('project-list');
     setLoading(true); setError('');
     try {
       const page = await api<Page<Project>>('/projects?offset=0&limit=50');
+      if (!isCurrent()) return;
       let values = page.items;
       if (projectId && !values.some((value) => value.id === projectId)) {
         const selected = await api<Project | null>(`/projects/${encodeURIComponent(projectId)}`);
+        if (!isCurrent()) return;
         if (selected) values = [...values, selected];
       }
       setProjects(values);
       setProjectPage(page);
       const next = values.some((value) => value.id === projectId) ? projectId : values[0]?.id ?? '';
+      if (next !== projectId) requestGate.current.selectProject(next);
       setProjectId(next);
       if (next) window.sessionStorage.setItem('memories-ui-project', next);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load registered projects.'); }
-    finally { setLoading(false); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load registered projects.'); }
+    finally { if (isCurrent()) setLoading(false); }
   }, [projectId]);
 
   const loadMoreProjects = async () => {
     if (!projectPage?.hasMore) return;
+    const isCurrent = requestGate.current.begin('project-page');
     setError('');
     try {
       const offset = projectPage.offset + projectPage.items.length;
       const next = await api<Page<Project>>(`/projects?offset=${offset}&limit=${projectPage.limit}`);
+      if (!isCurrent()) return;
       setProjects((current) => [...current, ...next.items.filter((item) => !current.some(({ id }) => id === item.id))]);
       setProjectPage(next);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load more projects.'); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load more projects.'); }
   };
 
   const loadMoreTasks = async () => {
     if (!projectId || !taskPage?.hasMore) return;
+    const requestedProjectId = projectId;
+    const isCurrent = requestGate.current.begin('task-page');
     setError('');
     try {
       const offset = taskPage.offset + taskPage.items.length;
-      const next = await api<Page<Task>>(`/projects/${encodeURIComponent(projectId)}/tasks?offset=${offset}&limit=${taskPage.limit}`);
+      const next = await api<Page<Task>>(`/projects/${encodeURIComponent(requestedProjectId)}/tasks?offset=${offset}&limit=${taskPage.limit}`);
+      if (!isCurrent() || next.items.some((task) => task.projectId !== requestedProjectId)) return;
       setTasks((current) => [...current, ...next.items.filter((item) => !current.some(({ id }) => id === item.id))]);
       setTaskPage(next);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load more tasks.'); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load more tasks.'); }
   };
 
   useEffect(() => { void loadProjects(); }, [loadProjects]);
@@ -112,65 +142,90 @@ export function App() {
   useEffect(() => {
     if (!projectId) { setKnowledge(null); setTasks([]); setTaskPage(null); return; }
     let current = true;
+    const isCurrent = requestGate.current.begin('project-read');
     setKnowledge(null); setTasks([]); setSelectedSection(''); setTaskRecord(null); setSelectedTaskId('');
     setLoading(true); setError('');
     Promise.all([
       api<Knowledge>(`/projects/${encodeURIComponent(projectId)}/knowledge`),
       api<Page<Task>>(`/projects/${encodeURIComponent(projectId)}/tasks?offset=0&limit=50`),
     ]).then(([nextKnowledge, nextTaskPage]) => {
-      if (!current) return;
+      if (!current || !isCurrent() || nextKnowledge.projectId !== projectId || nextTaskPage.items.some((task) => task.projectId !== projectId)) return;
       setKnowledge(nextKnowledge); setTasks(nextTaskPage.items); setTaskPage(nextTaskPage);
       const available = [...nextKnowledge.sections, ...nextKnowledge.reviewedSections];
       if (!available.some((section) => section.id === selectedSection)) setSelectedSection(available[0]?.id ?? '');
     }).catch((cause: unknown) => {
-      if (current) setError(cause instanceof Error ? cause.message : 'Could not load project information.');
-    }).finally(() => { if (current) setLoading(false); });
+      if (current && isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load project information.');
+    }).finally(() => { if (current && isCurrent()) setLoading(false); });
     return () => { current = false; };
   }, [projectId]);
 
   useEffect(() => {
     if (!projectId || view !== 'knowledge' || !selectedSection) return;
     let current = true;
+    const isCurrent = requestGate.current.begin('section-read');
     api<Knowledge>(`/projects/${encodeURIComponent(projectId)}/knowledge/sections?id=${encodeURIComponent(selectedSection)}`)
-      .then((value) => { if (current) setKnowledge(value); })
-      .catch((cause: unknown) => { if (current) setError(cause instanceof Error ? cause.message : 'Could not load this document section.'); });
+      .then((value) => { if (current && isCurrent() && value.projectId === projectId && value.section?.id === selectedSection) setKnowledge(value); })
+      .catch((cause: unknown) => { if (current && isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load this document section.'); });
     return () => { current = false; };
   }, [projectId, selectedSection, view]);
 
   const refreshProject = useCallback(async () => {
     if (!projectId) return;
+    const requestedProjectId = projectId;
+    const isCurrent = requestGate.current.begin('refresh-project');
     try {
       const [nextProject, nextTaskPage] = await Promise.all([
-        api<ProjectDetail>(`/projects/${encodeURIComponent(projectId)}`),
-        api<Page<Task>>(`/projects/${encodeURIComponent(projectId)}/tasks?offset=0&limit=50`),
+        api<ProjectDetail>(`/projects/${encodeURIComponent(requestedProjectId)}`),
+        api<Page<Task>>(`/projects/${encodeURIComponent(requestedProjectId)}/tasks?offset=0&limit=50`),
       ]);
+      if (!isCurrent() || nextProject.id !== requestedProjectId || nextTaskPage.items.some((task) => task.projectId !== requestedProjectId)) return;
       setKnowledge(nextProject.knowledge); setTasks(nextTaskPage.items); setTaskPage(nextTaskPage);
       setProjects((current) => current.map((item) => item.id === nextProject.id ? nextProject : item));
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not refresh the displayed local records.'); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not refresh the displayed local records.'); }
   }, [projectId]);
 
   const chooseProject = (id: string) => {
+    if (id === projectId) return;
+    requestGate.current.selectProject(id);
     setProjectId(id); window.sessionStorage.setItem('memories-ui-project', id);
-    setSelectedTaskId(''); setTaskRecord(null); setSearchResults(null); setKnowledge(null); setTasks([]); setTaskPage(null); setError('');
+    setSelectedTaskId(''); setTaskRecord(null); setSearchResults(null); setKnowledge(null); setTasks([]); setTaskPage(null); setTaskFilter(''); setError(''); setLoading(false);
   };
-  const chooseSection = (id: string) => { setSelectedSection(id); setKnowledge((value) => value ? { ...value, section: null } : value); };
+  const chooseSection = (id: string) => {
+    setKnowledge((value) => value ? { ...value, section: null } : value);
+    if (id === selectedSection && view === 'knowledge' && projectId) {
+      const requestedProjectId = projectId;
+      const isCurrent = requestGate.current.begin('section-read');
+      void api<Knowledge>(`/projects/${encodeURIComponent(requestedProjectId)}/knowledge/sections?id=${encodeURIComponent(id)}`)
+        .then((value) => { if (isCurrent() && value.projectId === requestedProjectId && value.section?.id === id) setKnowledge(value); })
+        .catch((cause: unknown) => { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load this document section.'); });
+    } else setSelectedSection(id);
+  };
   const showTask = async (id: string) => {
     if (!projectId) return;
+    const requestedProjectId = projectId;
+    const isCurrent = requestGate.current.begin('task-detail');
     setSelectedTaskId(id); setView('tasks'); setTaskRecord(null); setLoading(true); setError('');
-    try { setTaskRecord(await api<TaskRecord>(`/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(id)}`)); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load this task.'); }
-    finally { setLoading(false); }
+    try {
+      const record = await api<TaskRecord>(`/projects/${encodeURIComponent(requestedProjectId)}/tasks/${encodeURIComponent(id)}`);
+      if (isCurrent() && record.projectId === requestedProjectId && record.task.id === id) setTaskRecord(record);
+    }
+    catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not load this task.'); }
+    finally { if (isCurrent()) setLoading(false); }
   };
   const search = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!projectId || !query.trim()) return;
+    const requestedProjectId = projectId;
+    const requestedTaskId = taskFilter || null;
+    const isCurrent = requestGate.current.begin('search');
     setLoading(true); setError(''); setSearchResults(null);
     try {
       const params = new URLSearchParams({ q: query.trim() });
-      if (taskFilter) params.set('taskId', taskFilter);
-      setSearchResults(await api<SearchResult>(`/projects/${encodeURIComponent(projectId)}/search?${params.toString()}`));
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Search could not be completed.'); }
-    finally { setLoading(false); }
+      if (requestedTaskId) params.set('taskId', requestedTaskId);
+      const result = await api<SearchResult>(`/projects/${encodeURIComponent(requestedProjectId)}/search?${params.toString()}`);
+      if (isCurrent() && result.projectId === requestedProjectId && result.taskId === requestedTaskId) setSearchResults(result);
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Search could not be completed.'); }
+    finally { if (isCurrent()) setLoading(false); }
   };
   const openSearchItem = (item: SearchResult['matches'][number]) => {
     if (item.kind === 'project-section') { setSelectedSection(item.id); setView('knowledge'); }
@@ -185,7 +240,7 @@ export function App() {
     <div className="overview-grid">
       <section className="panel panel-pad" aria-labelledby="knowledge-status-heading">
         <div className="panel-header"><div className="panel-title"><BookOpenText size={16}/><h2 id="knowledge-status-heading">Project knowledge</h2></div><span className={stateTone(knowledge.freshness)}>{humanState(knowledge.freshness)}</span></div>
-        {knowledge.verifiedCommit ? <div className="callout"><AlertCircle size={14}/><span>Last verified at <code>{shortCommit(knowledge.verifiedCommit)}</code>{knowledge.branch ? ` on ${knowledge.branch}` : ''}. This view uses saved knowledge and does not check the current Git ref.</span></div> : <div className="callout"><CircleHelp size={14}/><span>No verified project refresh is recorded. The explorer will not start one automatically.</span></div>}
+        {knowledge.verifiedCommit ? <div className="callout"><AlertCircle size={14}/><span>Last verified at <code>{shortCommit(knowledge.verifiedCommit)}</code>{knowledge.verifiedBranch ? ` on ${knowledge.verifiedBranch}` : ''}. Current primary branch: {knowledge.branch ?? 'not configured'}. This view uses saved knowledge and does not check the current Git ref.</span></div> : <div className="callout"><CircleHelp size={14}/><span>No verified project refresh is recorded. Browser reads do not enqueue refresh work. Starting Memories may resume work that was already authorized and queued.</span></div>}
         <div className="knowledge-summary space-top">
           <div className="summary-cell"><div className="summary-label">Primary branch</div><div className="summary-value">{knowledge.branch ?? 'Not configured'}</div></div>
           <div className="summary-cell"><div className="summary-label">Verified commit</div><div className="summary-value"><code>{shortCommit(knowledge.verifiedCommit)}</code></div></div>
@@ -207,7 +262,7 @@ export function App() {
         </div>
         <hr className="section-divider"/>
         <div className="panel-header"><h3>Latest refresh</h3><button className="inline-link auto-width" type="button" onClick={() => setView('activity')}>Activity <ChevronRight size={13}/></button></div>
-        {knowledge.jobs[0] ? <div className="status-row"><span className={`status-dot ${knowledge.jobs[0].status === 'completed' ? 'good' : knowledge.jobs[0].status === 'failed' ? 'bad' : 'warn'}`}/><span>{humanState(knowledge.jobs[0].status)}</span><span className="small-meta">{shortCommit(knowledge.jobs[0].commit_id)}</span></div> : <p className="small-meta">No refresh attempts recorded.</p>}
+        {knowledge.latestRefresh ? <><div className="status-row"><span className={`status-dot ${knowledge.latestRefresh.status === 'completed' ? 'good' : knowledge.latestRefresh.status === 'failed' ? 'bad' : 'warn'}`}/><span>{humanState(knowledge.latestRefresh.status)}</span><span className="small-meta">{shortCommit(knowledge.latestRefresh.commitId)}</span></div><RefreshEvidence job={knowledge.latestRefresh} compact/></> : <p className="small-meta">No refresh jobs recorded.</p>}
         <p className="footer-note">Refresh status is shown for inspection. Start or resolve jobs through the explicit Memories workflow.</p>
       </aside>
     </div>
@@ -226,7 +281,8 @@ export function App() {
       <article className="panel article">
         {!selectedSectionRecord ? <div className="loading">Select a section to read its saved content.</div> : <>
           <div className="article-title-row"><div><div className="eyebrow">{categoryLabels[selectedSectionRecord.category] ?? selectedSectionRecord.category}</div><h1>{sectionTitle(selectedSectionRecord)}</h1></div><span className={stateTone(selectedSectionRecord.verification)}>{humanState(selectedSectionRecord.verification ?? 'git-tree')}</span></div>
-          <div className="toolbar space-bottom"><Citation source={selectedSectionRecord.citation}/><span className={stateTone(selectedSectionRecord.freshness)}>{humanState(selectedSectionRecord.freshness)}</span></div>
+          <div className="toolbar space-bottom">{(selectedSectionRecord.citations?.length ? selectedSectionRecord.citations : [selectedSectionRecord.citation]).map((source, index) => <Citation key={`${source.path}-${source.blob}-${index}`} source={source}/>)}<span className={stateTone(selectedSectionRecord.freshness)}>{humanState(selectedSectionRecord.freshness)}</span></div>
+          {selectedSectionRecord.reviewEvidence && <ReviewAttribution evidence={selectedSectionRecord.reviewEvidence}/>}
           {selectedSectionRecord.markdown ? <div className="article-body"><Markdown>{selectedSectionRecord.markdown}</Markdown></div> : <div className="loading">Loading section…</div>}
           <p className="footer-note">Citations identify saved source evidence. Their presence does not independently prove semantic correctness.</p>
         </>}
@@ -237,8 +293,8 @@ export function App() {
   const renderTasks = () => <>
     <div className="heading-row"><div><div className="eyebrow">Historical work</div><h1>Tasks & checkpoints</h1><p className="subtitle">Task history stays separate from current project documentation. Saved means persisted; it does not mean extracted or verified.</p></div></div>
     {!selectedTaskId && taskPage && taskPage.total > 0 && <div className="small-meta">Showing {tasks.length} of {taskPage.total} tasks.</div>}
-    {selectedTaskId && taskRecord ? <>
-      <div className="panel panel-pad task-summary"><div className="panel-header"><div><div className="eyebrow">Task</div><h2 className="space-above-small">{taskRecord.task.objective}</h2></div><button className="button secondary" type="button" onClick={() => { setSelectedTaskId(''); setTaskRecord(null); }}>All tasks</button></div><div className="task-meta"><span>ID {taskRecord.task.id}</span><span>Created {formatDate(taskRecord.task.createdAt)}</span><span>{taskRecord.checkpoints.length} of {taskRecord.checkpoints.length + taskRecord.omittedCheckpointCount} saved checkpoint{taskRecord.checkpoints.length + taskRecord.omittedCheckpointCount === 1 ? '' : 's'}</span></div>{taskRecord.truncated && <p className="footer-note">Showing the 20 most recent checkpoints. {taskRecord.omittedCheckpointCount} older checkpoint{taskRecord.omittedCheckpointCount === 1 ? ' is' : 's are'} not displayed.</p>}</div>
+    {selectedTaskId ? taskRecord && taskRecord.projectId === projectId && taskRecord.task.id === selectedTaskId ? <>
+      <div className="panel panel-pad task-summary"><div className="panel-header"><div><div className="eyebrow">Task</div><h2 className="space-above-small">{taskRecord.task.objective}</h2></div><button className="button secondary" type="button" onClick={() => { requestGate.current.cancel('task-detail'); setSelectedTaskId(''); setTaskRecord(null); }}>All tasks</button></div><div className="task-meta"><span>ID {taskRecord.task.id}</span><span>Created {formatDate(taskRecord.task.createdAt)}</span><span>{taskRecord.checkpoints.length} of {taskRecord.checkpoints.length + taskRecord.omittedCheckpointCount} saved checkpoint{taskRecord.checkpoints.length + taskRecord.omittedCheckpointCount === 1 ? '' : 's'}</span></div>{taskRecord.truncated && <p className="footer-note">Showing the 20 most recent checkpoints. {taskRecord.omittedCheckpointCount} older checkpoint{taskRecord.omittedCheckpointCount === 1 ? ' is' : 's are'} not displayed.</p>}</div>
       {taskRecord.checkpoints.length === 0 ? <section className="panel"><EmptyState title="No checkpoints saved">This task does not have saved checkpoint records yet.</EmptyState></section> : <div className="task-list">{taskRecord.checkpoints.map((checkpoint) => <article className="checkpoint-card" key={checkpoint.id}>
         <div className="checkpoint-top"><div><div className="result-title">{checkpoint.summary}</div><div className="task-meta"><span className="badge green"><Check size={10}/>Saved</span><span>{formatDate(checkpoint.createdAt)}</span><span>{checkpoint.sessionAgent}</span><span>Coverage: {checkpoint.coverage.status}</span></div></div><span className="small-meta">{checkpoint.id}</span></div>
         <div className="checkpoint-content">{checkpoint.details}</div>
@@ -246,7 +302,7 @@ export function App() {
         {checkpoint.coverage.notes && <p className="small-meta">Coverage note: {checkpoint.coverage.notes}</p>}
         {checkpoint.sources.length > 0 && <div className="checkpoint-sources">{checkpoint.sources.map((source, index) => <span className="citation" key={`${source.reference}-${index}`} title="Caller-reported source; not independently verified"><FileCode2 size={11}/>{source.reference}<span className="badge amber">unverified</span></span>)}</div>}
       </article>)}</div>}
-    </> : tasks.length === 0 ? <section className="panel"><EmptyState title="No tasks recorded">Explicitly created tasks will appear here, along with saved checkpoints and their provenance.</EmptyState></section> : <div className="task-list">{tasks.map((task) => <button className="task-card" key={task.id} type="button" onClick={() => void showTask(task.id)}><div className="task-top"><span className="task-title">{task.objective}</span><ChevronRight size={15} color="#7f9186"/></div><span className="task-meta"><span>{task.id}</span><span>{task.checkpointCount} saved checkpoint{task.checkpointCount === 1 ? '' : 's'}</span><span>Created {formatDate(task.createdAt)}</span>{task.latestCheckpointAt && <span>Latest {formatDate(task.latestCheckpointAt)}</span>}</span></button>)}</div>}
+    </> : <div className="panel loading" role="status">Loading saved task details… <button className="button secondary" type="button" onClick={() => { requestGate.current.cancel('task-detail'); setSelectedTaskId(''); setTaskRecord(null); }}>All tasks</button></div> : tasks.length === 0 ? <section className="panel"><EmptyState title="No tasks recorded">Explicitly created tasks will appear here, along with saved checkpoints and their provenance.</EmptyState></section> : <div className="task-list">{tasks.map((task) => <button className="task-card" key={task.id} type="button" onClick={() => void showTask(task.id)}><div className="task-top"><span className="task-title">{task.objective}</span><ChevronRight size={15} color="#7f9186"/></div><span className="task-meta"><span>{task.id}</span><span>{task.checkpointCount} saved checkpoint{task.checkpointCount === 1 ? '' : 's'}</span><span>Created {formatDate(task.createdAt)}</span>{task.latestCheckpointAt && <span>Latest {formatDate(task.latestCheckpointAt)}</span>}</span></button>)}</div>}
     {!selectedTaskId && taskPage?.hasMore && <button className="button secondary load-more-button" type="button" onClick={() => void loadMoreTasks()}>Load more tasks <span>{tasks.length} of {taskPage.total}</span></button>}
   </>;
 
@@ -261,7 +317,7 @@ export function App() {
       {searchResults.matches.length ? <div className="search-results">{searchResults.matches.map((item) => <article className="result-card" key={`${item.kind}-${item.id}`}>
         <div className="result-top"><div><p className="eyebrow">{item.kind === 'project-section' ? `Project · ${categoryLabels[item.category] ?? item.category}` : `Task · ${item.taskId}`}</p><h2 className="result-title">{item.kind === 'project-section' ? sectionTitle(item) : item.summary}</h2></div><span className={stateTone(item.freshness)}>{humanState(item.freshness)}</span></div>
         <p className="result-text">{item.kind === 'project-section' ? item.markdown.replace(/[#>*`_]/g, ' ').replace(/\s+/g, ' ').trim() : item.detailsExcerpt}</p>
-        <div className="toolbar">{item.kind === 'project-section' ? <><Citation source={item.citation}/><span className={stateTone(item.verification)}>{humanState(item.verification)}</span></> : <><span className="badge amber">Caller-reported, unverified</span><span className="small-meta">{formatDate(item.createdAt)} · coverage {item.coverage.status}</span></>}
+        <div className="toolbar">{item.kind === 'project-section' ? <>{(item.citations?.length ? item.citations : [item.citation]).map((source, index) => <Citation key={`${source.path}-${source.blob}-${index}`} source={source}/>)}<span className={stateTone(item.verification)}>{humanState(item.verification)}</span>{item.reviewEvidence && <ReviewAttribution evidence={item.reviewEvidence}/>}</> : <><span className="badge green">Saved checkpoint</span><span className="badge amber">Caller-reported, unverified</span><span className="small-meta">{formatDate(item.createdAt)} · coverage {item.coverage.status}{item.detailsTruncated ? ' · excerpt' : ''}</span>{item.citations.map((citation, index) => <span className="citation" key={`${citation.reference}-${index}`} title={citation.note ?? 'Caller-reported source; not independently verified'}><FileCode2 size={11}/>{citation.reference}<span className="badge amber">unverified</span></span>)}{item.omittedCitationCount > 0 && <span className="small-meta">+{item.omittedCitationCount} source references omitted</span>}</>}
           <button className="button secondary push-right" type="button" onClick={() => openSearchItem(item)}>Open <ChevronRight size={12}/></button>
         </div>
       </article>)}</div> : <section className="panel match-empty"><EmptyState title="No eligible matches">Try different words or choose a task to search its saved checkpoints.</EmptyState></section>}
@@ -272,7 +328,8 @@ export function App() {
   const renderActivity = () => <>
     <div className="heading-row"><div><div className="eyebrow">Saved job history</div><h1>Refresh activity</h1><p className="subtitle">Inspect refresh attempts and review status. This view does not start, retry, or resolve any job.</p></div></div>
     {!knowledge || (!knowledge.jobs.length && !knowledge.reviews.length) ? <section className="panel"><EmptyState title="No refresh activity">Explicit refresh requests and review records will appear here.</EmptyState></section> : <div className="activity-list">
-      {knowledge.jobs.map((job) => <article className="activity-card" key={job.id}><div className="task-top"><div><div className="task-title">Refresh at {shortCommit(job.commit_id)}</div><p className="small-meta zero-bottom">Job {job.id}</p></div><span className={stateTone(job.status)}>{humanState(job.status)}</span></div>{job.error && <div className="callout space-top"><AlertCircle size={13}/><span>{job.error}</span></div>}</article>)}
+      {knowledge.jobCount > knowledge.jobs.length && <p className="small-meta">Showing the {knowledge.jobs.length} most recent of {knowledge.jobCount} refresh jobs.</p>}
+      {knowledge.jobs.map((job) => <article className="activity-card" key={job.id}><div className="task-top"><div><div className="task-title">Refresh at {shortCommit(job.commitId)}</div><p className="small-meta zero-bottom">Job {job.id} · {formatDate(job.createdAt)}</p></div><span className={stateTone(job.status)}>{humanState(job.status)}</span></div>{job.error && <div className="callout space-top"><AlertCircle size={13}/><span>{job.error}</span></div>}<RefreshEvidence job={job}/></article>)}
       {knowledge.reviews.map((review) => <article className="activity-card" key={review.id}><div className="task-top"><div><div className="task-title">Review required</div><p className="small-meta zero-bottom">{review.reason}</p></div><span className={stateTone(review.resolution ? 'completed' : 'review-required')}>{review.resolution ? 'resolved' : 'open'}</span></div><p className="footer-note">Resolution is available through the explicit Memories review workflow.</p></article>)}
     </div>}
   </>;

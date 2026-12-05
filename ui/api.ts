@@ -1,9 +1,21 @@
 export type Citation = { commit: string; path: string; blob: string };
-export type ProjectSection = { id: string; title?: string; category: string; markdown?: string; citation: Citation; verification?: string; freshness?: string };
+export type CitationRange = Citation & { startLine: number; endLine: number };
+export type ReviewEvidence = { method: 'human-review'; reviewer: string; rationale: string; jobId: string; citations: CitationRange[] };
+export type ProjectSection = {
+  id: string; title?: string; category: string; markdown?: string; citation: Citation; citations?: CitationRange[];
+  reviewEvidence?: ReviewEvidence | null; verification?: string; freshness?: string;
+};
+export type RefreshAttempt = { ordinal: number; status: string; startedAt: string; finishedAt: string | null; error: string | null };
+export type RefreshActivity = {
+  id: string; status: string; commitId: string | null; error: string | null; createdAt: string;
+  mode: 'local' | 'provider'; sourceScope: string[] | null;
+  evidence: { mode: string; coverage: 'complete' | 'partial'; notes: string[] } | null;
+  attempts: RefreshAttempt[];
+};
 export type ProjectKnowledgeSummary = {
   branch: string | null; verifiedBranch: string | null; verifiedCommit: string | null; freshness: string;
   sectionCount: number; openReviewCount: number;
-  latestRefresh: { id: string; status: string; commitId: string | null } | null;
+  latestRefresh: RefreshActivity | null;
 };
 export type Project = {
   id: string; name: string; gitRoot?: string; createdAt: string;
@@ -21,14 +33,14 @@ export type TaskRecord = { projectId: string; task: Omit<Task, 'checkpointCount'
 export type Knowledge = ProjectKnowledgeSummary & {
   projectId: string; observedCommit: string | null; documents: Array<{ id: string; sectionCount: number }>;
   sections: ProjectSection[]; reviewedSections: ProjectSection[]; section: ProjectSection | null;
-  jobs: Array<{ id: string; status: string; commit_id: string | null; error: string | null }>;
+  jobs: RefreshActivity[]; jobCount: number;
   reviews: Array<{ id: string; reason: string; resolution: string | null }>;
 };
 export type SearchResult = {
   projectId: string; taskId: string | null; freshness: string; truncated: boolean; limitations: string[];
   matches: Array<
-    | { kind: 'project-section'; id: string; documentId: string; category: string; markdown: string; citation: Citation; verification: string; freshness: string }
-    | { kind: 'task-checkpoint'; id: string; taskId: string; summary: string; detailsExcerpt: string; createdAt: string; coverage: { status: string }; citations: Array<{ reference: string; kind: string }>; verification: string; freshness: string }
+    | { kind: 'project-section'; id: string; documentId: string; category: string; markdown: string; citation: Citation; citations?: CitationRange[]; reviewEvidence?: ReviewEvidence | null; verification: string; freshness: string }
+    | { kind: 'task-checkpoint'; id: string; taskId: string; summary: string; detailsExcerpt: string; detailsTruncated: boolean; createdAt: string; status: 'saved'; coverage: { status: string }; citations: Array<{ reference: string; kind: string; note?: string; verification: string }>; omittedCitationCount: number; verification: string; freshness: string }
   >;
 };
 
