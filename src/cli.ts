@@ -23,10 +23,11 @@ Commands:
   projects [--archived] List active or archived projects
   project-update      Update a project name, verified repository root or primary branch (JSON input)
   project-archive    Reversibly archive a project (JSON input)
+  project-restore-preview Inspect the current repository identity before a legacy restore (JSON input)
   project-restore    Restore an archived project (JSON input)
   task-create        Create or reuse a task by project and objective
   session-associate  Explicitly associate or switch a session to one task
-  checkpoint-save    Save an attributed checkpoint (returns status: saved after commit)
+  checkpoint-save    Save an attributed checkpoint (after lifecycle changes include a fresh task-briefing lifecycleVersion)
   checkpoint-update  Save only through the matching active session association
   task-load          Load a bounded packet for an explicit project and task
   task-briefing      Load a compact source-attributed task briefing
@@ -156,7 +157,7 @@ async function run(): Promise<void> {
       process.once('SIGTERM', stop);
       return;
     }
-    if (!['register-project', 'projects', 'project-update', 'project-archive', 'project-restore', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
+    if (!['register-project', 'projects', 'project-update', 'project-archive', 'project-restore-preview', 'project-restore', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
     if (stdin.isTTY && (args.inputFile === undefined || args.inputFile === '-') && !['register-project', 'projects', 'executor-disable'].includes(args.command)) {
@@ -187,7 +188,7 @@ async function run(): Promise<void> {
     const coreOperation = args.command === 'projects' ? 'project-list' : args.command;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(coreOperation as 'register-project' | 'project-list' | 'project-update' | 'project-archive' | 'project-restore' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', args.command === 'projects' ? { offset: 0, limit: 100, archived: args.archived ?? false } : input),
+        try: () => client.call(coreOperation as 'register-project' | 'project-list' | 'project-update' | 'project-archive' | 'project-restore-preview' | 'project-restore' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', args.command === 'projects' ? { offset: 0, limit: 100, archived: args.archived ?? false } : input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

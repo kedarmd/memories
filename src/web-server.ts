@@ -18,7 +18,7 @@ const mimeTypes: Record<string, string> = {
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 };
 
-type BrowserOperation = 'browser-projects' | 'project-list' | 'project-preview' | 'project-register' | 'project-update-preview' | 'project-update' | 'project-archive' | 'project-restore' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search' | 'browser-review-resolve' | 'browser-chat';
+type BrowserOperation = 'browser-projects' | 'project-list' | 'project-preview' | 'project-register' | 'project-update-preview' | 'project-update' | 'project-archive' | 'project-restore' | 'project-restore-preview' | 'browser-project' | 'browser-tasks' | 'browser-task' | 'browser-knowledge' | 'browser-search' | 'browser-review-resolve' | 'browser-chat';
 export type BrowserCore = Pick<SharedCoreClient, 'call'>;
 export type BrowserServer = {
   server: Server;
@@ -66,7 +66,7 @@ function staticPath(urlPath: string, webRoot: string): string | null {
 async function routeApi(request: IncomingMessage, response: ServerResponse, core: BrowserCore, signal: AbortSignal): Promise<void> {
   const parsed = new URL(request.url ?? '/', 'http://127.0.0.1');
   const parts = parsed.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
-  const scopedPost = parts.length === 4 && parts[0] === 'api' && parts[1] === 'projects' && ['reviews', 'chat', 'archive', 'restore', 'settings', 'settings-preview'].includes(parts[3] ?? '');
+  const scopedPost = parts.length === 4 && parts[0] === 'api' && parts[1] === 'projects' && ['reviews', 'chat', 'archive', 'restore', 'restore-preview', 'settings', 'settings-preview'].includes(parts[3] ?? '');
   const projectManagementPost = parts.length === 3 && parts[0] === 'api' && parts[1] === 'projects' && ['preview', 'register'].includes(parts[2] ?? '');
   if (request.method !== 'GET' && !(request.method === 'POST' && (scopedPost || projectManagementPost))) {
     sendJson(response, 405, { error: 'method_not_allowed' });
@@ -80,7 +80,7 @@ async function routeApi(request: IncomingMessage, response: ServerResponse, core
     input = z.object({ path: z.string().trim().min(1).max(2_000) }).strict().parse(await readBody(request));
   } else if (parts.length === 3 && parts[1] === 'projects' && parts[2] === 'register' && request.method === 'POST') {
     operation = 'project-register';
-    input = z.object({ path: z.string().trim().min(1).max(2_000), id, name: z.string().trim().min(1).max(160), branch: z.string().trim().max(240).nullable(), initialRefresh: z.boolean() }).strict().parse(await readBody(request));
+    input = z.object({ path: z.string().trim().min(1).max(2_000), id, name: z.string().trim().min(1).max(160), branch: z.string().trim().max(240).nullable(), initialRefresh: z.boolean(), expectedGitRoot: z.string().trim().min(1).max(2_000), expectedIdentity: z.string().regex(/^[a-f0-9]{64}$/u) }).strict().parse(await readBody(request));
   } else if (parts.length === 2 && parts[1] === 'projects') {
     const page = browserProjectListInput.parse(Object.fromEntries(parsed.searchParams));
     if (page.archived) {
@@ -121,10 +121,13 @@ async function routeApi(request: IncomingMessage, response: ServerResponse, core
     input = taskScope.parse({ projectId: parts[2] });
   } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'restore' && request.method === 'POST') {
     operation = 'project-restore';
+    input = z.object({ projectId: id, expectedIdentity: z.string().regex(/^[a-f0-9]{64}$/u).optional() }).strict().parse({ ...await readBody(request) as object, projectId: parts[2] });
+  } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'restore-preview' && request.method === 'POST') {
+    operation = 'project-restore-preview';
     input = taskScope.parse({ projectId: parts[2] });
   } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'settings' && request.method === 'POST') {
     operation = 'project-update';
-    input = z.object({ projectId: id, name: z.string().trim().min(1).max(160).optional(), path: z.string().trim().min(1).max(2_000).optional(), branch: z.string().trim().min(1).max(240).optional() })
+    input = z.object({ projectId: id, name: z.string().trim().min(1).max(160).optional(), path: z.string().trim().min(1).max(2_000).optional(), branch: z.string().trim().min(1).max(240).optional(), expectedRevision: z.string().regex(/^[a-f0-9]{64}$/u).optional(), expectedIdentity: z.string().regex(/^[a-f0-9]{64}$/u).optional() })
       .strict().refine((value) => value.projectId === parts[2], 'Project settings do not match path scope').parse(await readBody(request));
   } else if (parts.length === 4 && parts[1] === 'projects' && parts[3] === 'settings-preview' && request.method === 'POST') {
     operation = 'project-update-preview';

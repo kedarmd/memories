@@ -41,7 +41,18 @@ test('shared core archives project data without deleting history and rejects wri
   await client.call('session-associate', { projectId: 'project-archive', taskId: 'archive-task', sessionId: 'archive-session', sessionAgent: 'codex', workspace: '/synthetic' });
   await client.call('checkpoint-save', { projectId: 'project-archive', taskId: 'archive-task', dedupeKey: 'archive-checkpoint', summary: 'Keep this history', details: 'The checkpoint remains inspectable while archived.', sessionAgent: 'codex', sessionId: 'archive-session', workspace: '/synthetic', coverage: { status: 'partial', notes: '' }, sources: [] });
   await client.call('project-archive', { projectId: 'project-archive' });
-  await assert.rejects(client.call('task-create', { projectId: 'project-archive', id: 'blocked-task', objective: 'Must remain blocked' }), /archived/);
+  const archivedWrites = [
+    ['task-create', { projectId: 'project-archive' }], ['session-associate', { projectId: 'project-archive' }],
+    ['checkpoint-save', { projectId: 'project-archive' }], ['checkpoint-update', { projectId: 'project-archive' }],
+    ['extraction-enqueue', { projectId: 'project-archive' }], ['extraction-retry', { projectId: 'project-archive' }],
+    ['extraction-delete', { projectId: 'project-archive' }], ['refresh-configure', { projectId: 'project-archive' }],
+    ['refresh-enqueue', { projectId: 'project-archive' }], ['refresh-retry', { projectId: 'project-archive' }],
+    ['refresh-provider-configure', { projectId: 'project-archive' }], ['refresh-provider-disable', { projectId: 'project-archive' }],
+    ['knowledge-review', { projectId: 'project-archive' }], ['browser-review-resolve', { projectId: 'project-archive' }],
+    ['browser-chat', { projectId: 'project-archive', query: 'infer', allowInference: true }],
+    ['project-update', { projectId: 'project-archive', name: 'Blocked rename' }],
+  ] as const;
+  for (const [operation, input] of archivedWrites) await assert.rejects(client.call(operation, input), /archived/, operation);
   const history = await client.call('task-load', { projectId: 'project-archive', taskId: 'archive-task' }) as { checkpoints: Array<{ summary: string }> };
   assert.equal(history.checkpoints[0]?.summary, 'Keep this history');
   const archived = await client.call('project-list', { archived: true, offset: 0, limit: 10 }) as { items: Array<{ id: string; archivedAt: string | null }> };

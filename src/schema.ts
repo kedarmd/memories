@@ -7,6 +7,8 @@ export const projects = sqliteTable('projects', {
   gitRoot: text('git_root'),
   createdAt: text('created_at').notNull(),
   archivedAt: text('archived_at'),
+  gitIdentity: text('git_identity'),
+  lifecycleVersion: integer('lifecycle_version').notNull().default(0),
 }, (table) => [uniqueIndex('projects_git_root_unique').on(table.gitRoot)]);
 
 export const tasks = sqliteTable('tasks', {

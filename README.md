@@ -40,7 +40,7 @@ Run `memories register-project` from a repository in a terminal to resolve neste
 printf '%s\n' '{"id":"memories","name":"Memories","gitRoot":"/absolute/path/to/memories"}' | memories register-project
 ```
 
-List and manage existing projects with `memories projects`, `memories projects --archived`, `memories project-update --input settings.json`, `memories project-archive --input scope.json --confirm`, and `memories project-restore --input scope.json`. Archiving retains project data and invalidates active session associations. Settings changes cannot rebind a project to a different Git identity; changing the root clears session associations and repository-source consent after queued work has drained.
+List and manage existing projects with `memories projects`, `memories projects --archived`, `memories project-update --input settings.json`, `memories project-archive --input scope.json --confirm`, and `memories project-restore --input scope.json`. For legacy archived repositories without recorded identity evidence, inspect `memories project-restore-preview --input scope.json` and pass its current `identity` as `expectedIdentity` to the restore input; the output labels the historic identity as unverified. Archiving retains project data and invalidates active session associations. Settings changes cannot rebind a project to a different Git identity; changing the root clears session associations and repository-source consent after queued work has drained.
 
 ### 3. Start a task
 

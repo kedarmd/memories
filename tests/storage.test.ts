@@ -323,6 +323,11 @@ test('migration upgrade preserves existing identity and checkpoint rows and is r
     assert.equal(packet?.task.id, 't-old');
     assert.equal(packet?.checkpoints[0]?.id, 'cp-old');
     assert.equal(store.listProjects().items[0]?.archivedAt, null, 'legacy projects remain active after the additive migration');
+    const lifecycleDb = new Database(store.databasePath);
+    const lifecycle = lifecycleDb.prepare('SELECT git_identity,lifecycle_version FROM projects WHERE id=?').get('p-old') as { git_identity: string | null; lifecycle_version: number };
+    lifecycleDb.close();
+    assert.equal(lifecycle.git_identity, null, 'legacy Git identity remains explicitly unknown after migration');
+    assert.equal(lifecycle.lifecycle_version, 0);
     assert.deepEqual(packet?.checkpoints[0]?.coverage, { status: 'unknown', notes: 'Migration backfill; coverage was not recorded.' });
     assert.deepEqual(packet?.checkpoints[0]?.sources, []);
     store.close();
@@ -361,7 +366,7 @@ test('archive is reversible, preserves history and invalidates the active associ
     assert.equal(store.listProjects({ archived: true }).items[0]?.id, 'archive-me');
     assert.deepEqual(store.restoreProject({ projectId: 'archive-me' }), { projectId: 'archive-me', archived: false, changed: true });
     assert.equal(store.projectArchived('archive-me'), false);
-    assert.throws(() => store.updateCheckpoint(checkpoint('archive-me', 'archive-task', 'new-after-restore')), /not actively associated/);
+    assert.throws(() => store.updateCheckpoint(checkpoint('archive-me', 'archive-task', 'new-after-restore')), /fresh task briefing|not actively associated|staged before a project lifecycle/);
     store.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

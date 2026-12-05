@@ -65,6 +65,9 @@ test('interactive registration prompts in a PTY, resolves nested Git roots, and 
   const archivedList = runCli(['projects', '--archived']);
   assert.equal(archivedList.status, 0, archivedList.stderr);
   assert.match(archivedList.stdout, /Updated display/u);
+  const restorePreview = runCli(['project-restore-preview'], JSON.stringify({ projectId: 'custom-id' }));
+  assert.equal(restorePreview.status, 0, restorePreview.stderr);
+  assert.match(restorePreview.stdout, /"identityStatus": "verified"/u);
   const restored = runCli(['project-restore'], JSON.stringify({ projectId: 'custom-id' }));
   assert.equal(restored.status, 0, restored.stderr);
 

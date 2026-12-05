@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, projectUpdateInput, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
 import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
 
@@ -39,6 +39,7 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('project-update'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('project-archive'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('project-restore'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-restore-preview'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-create'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
@@ -464,26 +465,31 @@ async function runCore(root: string): Promise<void> {
           };
           switch (request.op) {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
-            case 'register-project': return store.registerProject(request.input as RegisterProject);
+            case 'register-project': return withInvocationGate(endpoint.root, () => store.registerProject(request.input as RegisterProject));
             case 'project-list': return store.listProjects(request.input);
             case 'project-preview': return store.previewBrowserProject(request.input);
             case 'project-register': return withInvocationGate(endpoint.root, async () => store.registerBrowserProject(request.input, () => closing || cancelled.has(id)));
             case 'project-update-preview': return withInvocationGate(endpoint.root, () => store.previewProjectUpdate(request.input));
             case 'project-update': return withInvocationGate(endpoint.root, () => {
               if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before changing project settings.');
+              const update = projectUpdateInput.parse(request.input);
+              const plan = store.previewProjectUpdate({ projectId: update.projectId, ...(update.path ? { path: update.path } : {}), ...(update.branch ? { branch: update.branch } : {}) });
+              if (plan.rootChanged && inflight > 1) throw new Error('Other core requests are still in flight. Wait for them to finish before changing the project root.');
               return store.updateProject(request.input);
             });
             case 'project-archive': return withInvocationGate(endpoint.root, () => {
               if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before archiving a project.');
+              if (inflight > 1) throw new Error('Other core requests are still in flight. Wait for them to finish before archiving the project.');
               return store.archiveProject(request.input);
             });
             case 'project-restore': return withInvocationGate(endpoint.root, () => store.restoreProject(request.input));
+            case 'project-restore-preview': return withInvocationGate(endpoint.root, () => store.previewProjectRestore(request.input));
             case 'task-create': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.createTask(request.input as CreateTask); });
             case 'session-associate': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.associateSession(request.input as AssociateSession); });
             case 'checkpoint-save': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.saveCheckpoint(request.input as SaveCheckpoint); });
             case 'checkpoint-update': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.updateCheckpoint(request.input as UpdateCheckpoint); });
             case 'task-load': return store.loadTask(request.input as LoadTask);
-            case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
+            case 'task-briefing': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.loadTaskBriefing(request.input as LoadTaskBriefing); });
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
                 const priorSelection = store.executorSelection();

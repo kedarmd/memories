@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
 import Database from 'better-sqlite3';
@@ -24,8 +25,19 @@ export function inspectRepositoryPath(rawPath: string): { gitRoot: string; name:
   return { gitRoot, name: title, suggestedId: base, suggestedBranch };
 }
 
+export function repositoryIdentity(root: string): string {
+  const canonicalRoot = realpathSync(resolve(root));
+  const commonDir = realpathSync(resolve(canonicalRoot, git(canonicalRoot, 'rev-parse', '--git-common-dir')));
+  const info = statSync(commonDir);
+  return createHash('sha256').update(`${canonicalRoot}\0${commonDir}\0${info.dev}:${info.ino}`).digest('hex');
+}
+
 export function suggestUniqueProjectId(db: Database.Database, path: string): { suggestedId: string; conflictProjectId: string | null } {
-  const conflict = db.prepare('SELECT id FROM projects WHERE git_root=?').get(path) as { id: string } | undefined;
+  const existing = db.prepare('SELECT id,git_root FROM projects WHERE git_root IS NOT NULL').all() as Array<{ id: string; git_root: string }>;
+  const conflict = existing.find((item) => {
+    try { return inspectRepositoryPath(item.git_root).gitRoot === path; }
+    catch { try { return realpathSync(resolve(item.git_root)) === path; } catch { return false; } }
+  });
   if (conflict) return { suggestedId: conflict.id, conflictProjectId: conflict.id };
   const base = (basename(path).toLowerCase().replace(/[^a-z0-9._:-]+/gu, '-').replace(/^[^a-z0-9]+/u, '') || 'project').slice(0, 100);
   let candidate = base;

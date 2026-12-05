@@ -87,3 +87,28 @@ test('lifecycle delivery only saves an explicitly staged matching checkpoint', a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('capture drafts from before archive or root lifecycle changes stay stale after restore and reassociation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-capture-generation-'));
+  const client = new SharedCoreClient(root);
+  const association = { projectId: 'generation-project', taskId: 'generation-task', sessionId: 'generation-session', sessionAgent: 'codex', workspace: '/workspace' };
+  const draft = { ...association, approved: true, summary: 'Before archive', details: 'Must not deliver after restore.', coverage: { status: 'complete', notes: '' }, sources: [] };
+  const event = { hook_event_name: 'Stop', stop_hook_active: false, session_id: association.sessionId, cwd: association.workspace };
+  try {
+    await client.connect();
+    await client.call('register-project', { id: association.projectId, name: 'Generation project' });
+    await client.call('task-create', { projectId: association.projectId, id: association.taskId, objective: 'Lifecycle generation' });
+    await client.call('session-associate', association);
+    await runCapture('stage', root, draft);
+    await client.call('project-archive', { projectId: association.projectId });
+    await client.call('project-restore', { projectId: association.projectId });
+    await client.call('session-associate', association);
+    await assert.rejects(runCapture('codex-stop', root, event), /staged before a project lifecycle change/u);
+    const legacySave = { ...association, dedupeKey: 'late-legacy-save', summary: 'Late legacy save', details: 'Should be rejected without generation.', coverage: { status: 'complete', notes: '' }, sources: [] };
+    await assert.rejects(client.call('checkpoint-save', legacySave), /fresh task briefing/u);
+    const currentBriefing = await client.call('task-briefing', { projectId: association.projectId, taskId: association.taskId, sessionId: association.sessionId }) as { lifecycleVersion: number };
+    assert.equal((await client.call('checkpoint-save', { ...legacySave, lifecycleVersion: currentBriefing.lifecycleVersion }) as { summary: string }).summary, 'Late legacy save');
+    const packet = await client.call('task-load', { projectId: association.projectId, taskId: association.taskId }) as { checkpoints: unknown[] };
+    assert.equal(packet.checkpoints.length, 1);
+  } finally { client.close(); rmSync(root, { recursive: true, force: true }); }
+});

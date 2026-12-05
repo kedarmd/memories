@@ -14,8 +14,9 @@ const identity = z.object({
 });
 const workspace = z.string().min(1).max(2_000).refine((value) => isAbsolute(value) && resolve(value) === value);
 const draftInput = updateCheckpointInput.omit({ dedupeKey: true }).extend({
-  ...identity.shape, workspace, approved: z.literal(true),
+  ...identity.shape, workspace, lifecycleVersion: z.number().int().nonnegative(), approved: z.literal(true),
 });
+const stageInput = draftInput.omit({ lifecycleVersion: true });
 const codexStop = z.object({
   hook_event_name: z.literal('Stop'), session_id: identity.shape.sessionId, cwd: workspace,
   stop_hook_active: z.boolean(),
@@ -23,7 +24,7 @@ const codexStop = z.object({
 const openCodeSuccess = z.object({
   type: z.literal('session.execution.succeeded'), sessionId: identity.shape.sessionId, workspace,
 }).strict();
-const briefingSession = z.object({ session: identity.extend({ workspace }) });
+const briefingSession = z.object({ session: identity.extend({ workspace }), lifecycleVersion: z.number().int().nonnegative() });
 const saved = z.object({ status: z.literal('saved'), id: z.string().min(1) });
 
 function errorCode(error: unknown): unknown {
@@ -60,14 +61,15 @@ async function withCore<T>(dataDir: string, action: (client: SharedCoreClient) =
 }
 
 async function stage(dataDir: string, input: unknown) {
-  const draft = draftInput.parse(input);
+  const draft = stageInput.parse(input);
   const { projectId, taskId, sessionId } = draft;
-  const { session } = briefingSession.parse(await withCore(dataDir,
+  const briefing = briefingSession.parse(await withCore(dataDir,
     (client) => client.call('task-briefing', { projectId, taskId, sessionId })));
+  const { session } = briefing;
   if (session.sessionAgent !== draft.sessionAgent || session.workspace !== draft.workspace) {
     throw new Error('Draft harness and workspace must match the active session association.');
   }
-  const serialized = JSON.stringify(draft);
+  const serialized = JSON.stringify({ ...draft, lifecycleVersion: briefing.lifecycleVersion });
   if (Buffer.byteLength(serialized) > MAX_INPUT_BYTES) throw new Error('Capture draft exceeds input limit.');
   const target = draftPath(dataDir, draft, true);
   const temporary = target + '.' + randomUUID();
