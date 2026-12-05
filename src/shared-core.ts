@@ -27,6 +27,7 @@ const idleMs = 1_000;
 const IPC_PROTOCOL_VERSION = 1;
 const cliEntrypoint = () => fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url));
 const CoreIdentitySchema = z.object({ protocolVersion: z.literal(IPC_PROTOCOL_VERSION), coreId: z.string().uuid(), pid: z.number().int(), dataRoot: z.string() }).strict();
+const ChatRunnerMetadataSchema = z.object({ pid: z.number().int().min(2), startTime: z.string().min(1).max(100), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u) }).strict();
 const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
@@ -70,6 +71,14 @@ export function parseCoreIdentity(value: unknown, expectedDataRoot: string): z.i
   const identity = CoreIdentitySchema.parse(value);
   if (identity.dataRoot !== expectedDataRoot) throw new Error('Core endpoint identity does not match configured data root');
   return identity;
+}
+
+function readChatRunnerMetadata(path: string): z.infer<typeof ChatRunnerMetadataSchema> | null {
+  if (!existsSync(path)) return null;
+  const metadata = lstatSync(path);
+  if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || (metadata.mode & 0o600) !== 0o600 ||
+      (process.getuid && metadata.uid !== process.getuid())) throw new Error('Chat ownership metadata is not a private regular file');
+  return ChatRunnerMetadataSchema.parse(JSON.parse(readFileSync(path, 'utf8')) as unknown);
 }
 
 function paths(root: string): { root: string; dir: string; socket: string; lock: string } {
@@ -212,6 +221,7 @@ async function runCore(root: string): Promise<void> {
   let activeRunner: ChildProcess | undefined;
   let activeChatRunner: ChildProcess | undefined;
   let activeChatRunnerStartTime: string | null = null;
+  let activeChatRunnerAttemptId: string | null = null;
   let activeRunnerScope: { refreshProjectId?: string; attemptId: string } | undefined;
   let activeRunnerStartTime: string | null = null;
   let serverClosed = false;
@@ -435,6 +445,7 @@ async function runCore(root: string): Promise<void> {
       if (request.op !== 'identity' && Number.isFinite(delay) && delay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(delay, 5_000)));
       if (cancelled.delete(id)) throw Object.assign(new Error('Request cancelled before operation commit'), { code: 'cancelled' });
       let revokeActiveExecutor = false;
+      let revokeActiveChat = false;
       let revokeRefreshProjectId: string | undefined;
       let revokeRefreshAll = false;
       const result = await Effect.runPromise(Effect.tryPromise({
@@ -451,9 +462,13 @@ async function runCore(root: string): Promise<void> {
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
                 const priorSelection = store.executorSelection();
+                const priorConfiguration = store.executorConfiguration();
+                const priorChatGeneration = store.executorAuthorizationGeneration();
                 const configured = store.configureExecutor(request.input);
                 const selection = store.executorSelection();
-                revokeActiveExecutor = priorSelection?.selectionVersion !== selection?.selectionVersion;
+                const configuration = store.executorConfiguration();
+                revokeActiveExecutor = priorConfiguration?.consentVersion !== configuration?.consentVersion;
+                revokeActiveChat = priorChatGeneration !== store.executorAuthorizationGeneration();
                 store.knowledge.executorChanged(selection);
                 revokeRefreshAll = priorSelection?.selectionVersion !== selection?.selectionVersion;
                 return configured;
@@ -462,6 +477,7 @@ async function runCore(root: string): Promise<void> {
             case 'executor-disable': {
               return withInvocationGate(endpoint.root, () => {
                 revokeActiveExecutor = true;
+                revokeActiveChat = true;
                 const disabled = store.disableExecutor();
                 store.knowledge.executorChanged(null);
                 revokeRefreshAll = true;
@@ -513,19 +529,21 @@ async function runCore(root: string): Promise<void> {
               // Bind consent to the globally approved model generation when
               // this request enters the core, before retrieval/preflight work.
               const approvedSelection = input.allowInference ? store.executorSelection() : null;
+              const approvedGeneration = input.allowInference ? store.executorAuthorizationGeneration() : null;
               const result = store.knowledge.searchStored({ projectId: input.projectId, query: input.query, ...(input.taskId ? { taskId: input.taskId } : {}) });
               if (!input.allowInference) return { ...result, answer: null, message: 'Retrieved saved-memory matches only. No model was called.' };
               if (!result.matches.length) return { ...result, answer: null, message: 'No matching saved memories were found. No model was called.' };
               if (workerActive || store.queuedExtractionExists() || store.knowledge.queued()) {
                 throw new Error('The shared AI worker is busy. Try chat inference after queued extraction and refresh work completes.');
               }
+              if (workerUnsafe) throw new Error('Executor cleanup is uncertain; chat inference remains fail-closed');
               workerActive = true;
               if (idle) clearTimeout(idle);
               const selection = approvedSelection;
               const attemptId = `chat_${randomUUID()}`;
               try {
                 if (!selection) throw new Error('Configure a global executor before requesting chat inference');
-                if (workerUnsafe) throw new Error('Executor cleanup is uncertain; chat inference remains fail-closed');
+                if (!approvedGeneration) throw new Error('Chat authorization generation is unavailable');
                 const records = result.matches.map((item) => item.kind === 'project-section'
                   ? { id: item.id, kind: item.kind, text: item.markdown, citations: (item.citations ?? [item.citation]).map((source) => `${source.path}@${source.commit}`),
                     evidenceState: `${item.verification ?? 'unverified'}; freshness ${item.freshness ?? 'unknown'}` }
@@ -533,31 +551,59 @@ async function runCore(root: string): Promise<void> {
                     ? item.citations.map((source: unknown) => typeof source === 'object' && source !== null && 'reference' in source ? String(source.reference) : 'unlabeled source') : [],
                     evidenceState: `caller-reported; coverage ${String((item.coverage as { status?: unknown } | undefined)?.status ?? 'unknown')}; freshness historical` });
                 const boundedRecords = records.map((record) => ({ ...record, text: redactExtractionText(record.text), citations: record.citations.map(redactExtractionText), evidenceState: redactExtractionText(record.evidenceState) }));
-                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, selectionVersion: selection.selectionVersion, attemptId,
+                const answer = await runMemoryChatRunner(endpoint.root, { model: selection.model, authorizationGeneration: approvedGeneration, attemptId,
                   projectId: input.projectId, question: redactExtractionText(input.query), records: boundedRecords },
                   () => closing || cancelled.has(id), (child, chatAttemptId) => {
                     if (!child) return;
                     if (!child.pid) throw new Error('Could not establish memory chat process identity');
                     const startTime = linuxProcessIdentity(child.pid);
                     if (!startTime) throw new Error('Could not establish memory chat process identity');
-                    activeChatRunner = child; activeChatRunnerStartTime = startTime;
                     writeFileSync(join(endpoint.root, '.memories-active-chat.json'), JSON.stringify({ pid: child.pid, startTime, attemptId: chatAttemptId }), { mode: 0o600, flag: 'wx' });
+                    activeChatRunner = child; activeChatRunnerStartTime = startTime; activeChatRunnerAttemptId = chatAttemptId;
                   });
                 return { ...result, answer, message: 'Answer generated from the retrieved saved-memory records. This question and answer are not stored.' };
               } finally {
                 let chatDrained = true;
-                if (activeChatRunner?.pid && linuxProcessGroupMembers(activeChatRunner.pid).length) {
+                const registryPath = join(endpoint.root, '.memories-active-chat.json');
+                let registeredAttempt: string | null = null;
+                try { registeredAttempt = readChatRunnerMetadata(registryPath)?.attemptId ?? null; }
+                catch { workerUnsafe = true; chatDrained = false; }
+                if (activeChatRunnerAttemptId && activeChatRunnerAttemptId !== attemptId) { workerUnsafe = true; chatDrained = false; }
+                if (registeredAttempt && registeredAttempt !== attemptId) { workerUnsafe = true; chatDrained = false; }
+                if (chatDrained && activeChatRunnerAttemptId === attemptId && !registeredAttempt) {
+                  try {
+                    if (!activeChatRunner?.pid || !activeChatRunnerStartTime) throw new Error('Active chat runner identity is unavailable for recovery metadata');
+                    writeFileSync(registryPath, JSON.stringify({ pid: activeChatRunner.pid, startTime: activeChatRunnerStartTime, attemptId }), { mode: 0o600, flag: 'wx' });
+                    registeredAttempt = attemptId;
+                  } catch { workerUnsafe = true; chatDrained = false; }
+                }
+                if (chatDrained && activeChatRunner?.pid && activeChatRunnerAttemptId === attemptId && linuxProcessGroupMembers(activeChatRunner.pid).length) {
                   try { store.terminateOrphanRunner(activeChatRunner.pid, activeChatRunnerStartTime); }
                   catch { workerUnsafe = true; chatDrained = false; }
                 }
                 if (chatDrained) {
-                  try { store.cleanupAttemptArtifacts(attemptId); } catch { workerUnsafe = true; chatDrained = false; }
+                  const failureFile = process.env.NODE_TEST_CONTEXT && process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE;
+                  if (failureFile && existsSync(failureFile)) {
+                    try {
+                      unlinkSync(failureFile);
+                      const artifact = join(endpoint.root, `.memories-extraction-${attemptId}`);
+                      mkdirSync(artifact, { mode: 0o700 });
+                      writeFileSync(join(artifact, 'synthetic-stale-output'), 'cleanup recovery fixture', { mode: 0o600 });
+                      throw new Error('Synthetic chat artifact cleanup failure');
+                    } catch { workerUnsafe = true; chatDrained = false; }
+                  } else {
+                    try { store.cleanupAttemptArtifacts(attemptId); } catch { workerUnsafe = true; chatDrained = false; }
+                  }
                   if (chatDrained) {
-                    try { unlinkSync(join(endpoint.root, '.memories-active-chat.json')); } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) { workerUnsafe = true; chatDrained = false; } }
+                    try {
+                      const finalRegistry = readChatRunnerMetadata(registryPath);
+                      if (finalRegistry?.attemptId === attemptId) unlinkSync(registryPath);
+                      else if (finalRegistry) throw new Error('Chat ownership metadata changed before cleanup completed');
+                    } catch { workerUnsafe = true; chatDrained = false; }
                   }
                 }
                 workerActive = false;
-                if (chatDrained) { activeChatRunner = undefined; activeChatRunnerStartTime = null; }
+                if (chatDrained) { activeChatRunner = undefined; activeChatRunnerStartTime = null; activeChatRunnerAttemptId = null; }
                 queueExtractionWorker();
               }
             }
@@ -567,7 +613,7 @@ async function runCore(root: string): Promise<void> {
       }));
       if (revokeActiveExecutor || revokeRefreshProjectId || revokeRefreshAll) await stopActiveExecutorForConsentChange(revokeRefreshProjectId, revokeRefreshAll);
       if (revokeActiveExecutor) await stopActiveCheckpointExecutorForConsentChange();
-      if (revokeActiveExecutor) await drainActiveChatRunner();
+              if (revokeActiveChat) await drainActiveChatRunner();
       if (request.op === 'extraction-enqueue' || request.op === 'extraction-retry' || request.op === 'refresh-enqueue' || request.op === 'refresh-retry') queueExtractionWorker();
       const checkpointWrite = request.op === 'checkpoint-save' || request.op === 'checkpoint-update';
       const committedKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
@@ -605,12 +651,12 @@ async function runCore(root: string): Promise<void> {
   const chatRegistry = join(endpoint.root, '.memories-active-chat.json');
   if (existsSync(chatRegistry)) {
     try {
-      const metadata = lstatSync(chatRegistry);
-      if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || (metadata.mode & 0o600) !== 0o600 ||
-          (process.getuid && metadata.uid !== process.getuid())) throw new Error('Chat ownership metadata is not a private regular file');
-      const runner = z.object({ pid: z.number().int().min(2), startTime: z.string().min(1).max(100), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u) }).strict().parse(JSON.parse(readFileSync(chatRegistry, 'utf8')) as unknown);
+      const runner = readChatRunnerMetadata(chatRegistry);
+      if (!runner) throw new Error('Chat ownership metadata disappeared during recovery');
       store.terminateOrphanRunner(runner.pid, runner.startTime);
       store.cleanupAttemptArtifacts(runner.attemptId);
+      const confirmed = readChatRunnerMetadata(chatRegistry);
+      if (confirmed?.attemptId !== runner.attemptId) throw new Error('Chat ownership metadata changed during recovery');
       unlinkSync(chatRegistry);
     } catch (error) {
       try { owner.exec('ROLLBACK'); } catch { /* startup ownership transaction is released on close */ }

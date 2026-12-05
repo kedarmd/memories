@@ -411,12 +411,17 @@ export class MemoriesStore {
   }
 
   executorSelection(): { provider: 'codex-cli'; model: string; selectionVersion: string } | null {
-    const row = this.#db.prepare('SELECT provider,model,updated_at FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
+    const row = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
     if (!row || row.provider !== 'codex-cli') return null;
     const model = String(row.model);
-    // Include the persisted configuration generation so disable/re-enable of
-    // the same model invalidates requests that captured an earlier approval.
-    return { provider: 'codex-cli', model, selectionVersion: createHash('sha256').update(JSON.stringify([row.provider, model, row.updated_at])).digest('hex') };
+    // This stable identity is persisted with Batch B repository-source grants.
+    return { provider: 'codex-cli', model, selectionVersion: createHash('sha256').update(JSON.stringify([row.provider, model])).digest('hex') };
+  }
+
+  executorAuthorizationGeneration(): string | null {
+    const row = this.#db.prepare('SELECT provider,model,updated_at FROM executor_settings WHERE id=1 AND enabled=1').get() as SqlRow | undefined;
+    if (!row || row.provider !== 'codex-cli') return null;
+    return createHash('sha256').update(JSON.stringify([row.provider, row.model, row.updated_at])).digest('hex');
   }
 
   enqueueExtraction(raw: unknown): Record<string, unknown> {

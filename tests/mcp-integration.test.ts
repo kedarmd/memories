@@ -36,17 +36,21 @@ test('browser chat binds provider consent to its request and drains the real run
   const root = await mkdtemp(join(tmpdir(), 'memories-browser-chat-consent-'));
   const fake = join(root, 'fake-codex');
   const promptFile = join(root, 'provider-prompt.json');
+  const cleanupFailFile = join(root, 'fail-chat-cleanup-once');
   const checkpointId = `cp_${createHash('sha256').update('chat-project-a\0chat-task-a\0chat-a').digest('hex').slice(0, 24)}`;
   const fakePath = process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
+  const previousCleanupFailFile = process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE;
   writeFileSync(fake, `#!/usr/bin/env node
 let input=''; process.stdin.on('data', chunk => input += chunk);
 process.stdin.on('end', () => {
   const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(promptFile)}, input, {mode:0o600});
-  setTimeout(() => { const output=process.argv[process.argv.indexOf('--output-last-message')+1]; fs.writeFileSync(output, JSON.stringify({answer:'The saved retry policy remains explicit.',citedRecordIds:[${JSON.stringify(checkpointId)}],uncertainty:'One historical checkpoint supports this answer.'}), {mode:0o600}); }, 10000);
+  const finish=()=>{ const output=process.argv[process.argv.indexOf('--output-last-message')+1]; fs.writeFileSync(output, JSON.stringify({answer:'The saved retry policy remains explicit.',citedRecordIds:[${JSON.stringify(checkpointId)}],uncertainty:'One historical checkpoint supports this answer.'}), {mode:0o600}); };
+  setTimeout(finish, input.includes('cleanup fixture') ? 0 : 10000);
 });
 `, { mode: 0o700 });
   chmodSync(fake, 0o700);
   process.env.MEMORIES_TEST_CODEX_EXECUTABLE = fake;
+  process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE = cleanupFailFile;
   const client = new SharedCoreClient(root);
   let replacement: SharedCoreClient | undefined;
   writeFileSync(join(root, 'index.html'), '<!doctype html><title>fixture</title>');
@@ -57,6 +61,8 @@ process.stdin.on('end', () => {
     try { await browser.close(); } catch { /* not listening */ }
     if (fakePath === undefined) delete process.env.MEMORIES_TEST_CODEX_EXECUTABLE;
     else process.env.MEMORIES_TEST_CODEX_EXECUTABLE = fakePath;
+    if (previousCleanupFailFile === undefined) delete process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE;
+    else process.env.MEMORIES_TEST_CHAT_CLEANUP_FAIL_FILE = previousCleanupFailFile;
     await rm(root, { recursive: true, force: true });
   });
 
@@ -124,6 +130,30 @@ process.stdin.on('end', () => {
   assert.deepEqual(linuxProcessGroupMembers(interruptedRunner.pid), [], 'replacement core recovers and drains the persisted chat process group before serving');
   assert.equal(existsSync(join(root, '.memories-active-chat.json')), false);
   assert.equal(existsSync(join(root, `.memories-extraction-${interruptedRunner.attemptId}`)), false);
+
+  await replacement.call('executor-configure', { provider: 'codex-cli', model: 'fixture-model', consentCategories: ['checkpoint-text'], enabled: true });
+  writeFileSync(cleanupFailFile, 'fail once', { mode: 0o600 });
+  const cleanupResponse = await replacement.call('browser-chat', { projectId: 'chat-project-a', taskId: 'chat-task-a', query: 'retry cleanup fixture', allowInference: true }) as {
+    answer: { answer: string } | null;
+  };
+  assert.match(cleanupResponse.answer?.answer ?? '', /retry policy/u);
+  const retainedMetadata = readFileSync(join(root, '.memories-active-chat.json'), 'utf8');
+  const retainedRunner = JSON.parse(retainedMetadata) as { pid: number; attemptId: string };
+  const retainedArtifacts = join(root, `.memories-extraction-${retainedRunner.attemptId}`);
+  assert.ok(existsSync(retainedArtifacts), 'simulated cleanup failure leaves the prior attempt artifacts for startup recovery');
+  await assert.rejects(replacement.call('browser-chat', { projectId: 'chat-project-a', taskId: 'chat-task-a', query: 'retry cleanup fixture', allowInference: true }),
+    /cleanup is uncertain/u, 'a later opted-in request fails before entering a new attempt cleanup scope');
+  assert.equal(readFileSync(join(root, '.memories-active-chat.json'), 'utf8'), retainedMetadata,
+    'a rejected request cannot unlink or replace the previous attempt recovery pointer');
+  assert.ok(existsSync(retainedArtifacts), 'the rejected request cannot delete another attempt\'s artifacts');
+
+  const uncertainCorePid = replacement.identity!.pid;
+  replacement.close();
+  process.kill(uncertainCorePid, 'SIGKILL');
+  replacement = new SharedCoreClient(root);
+  await replacement.connect();
+  assert.equal(existsSync(join(root, '.memories-active-chat.json')), false, 'startup clears the original registry only after recovery cleanup succeeds');
+  assert.equal(existsSync(retainedArtifacts), false, 'startup recovery removes the retained private artifacts');
 });
 
 test('IPC frame limits apply per newline frame across fragments and coalesced batches', () => {
@@ -921,9 +951,11 @@ rmSync(active,{recursive:true,force:true});
     assert.equal(existsSync(activeLock), true, 'revocation fixture reached the active executor');
     const disableClient = new SharedCoreClient(root);
     await disableClient.connect();
-    const disabled = await disableClient.call('executor-disable', {});
+    const changedConsent = await disableClient.call('executor-configure', {
+      provider: 'codex-cli', model: 'synthetic-fixture-model', consentCategories: [], enabled: true,
+    });
     disableClient.close();
-    assert.equal((disabled as { enabled: boolean }).enabled, false);
+    assert.equal((changedConsent as { enabled: boolean }).enabled, true);
     const revokeStatus = await mcp.client.callTool({ name: 'extraction_inspect', arguments: { projectId: 'queue-project-a', taskId: 'queue-task-a', jobId: revokeJob.id } });
     const revokeRecord = (revokeStatus.structuredContent as { result: { status: string; attempts: Array<{ id: string; runnerActive: boolean }> } }).result;
     assert.equal(revokeRecord.status, 'review-required');

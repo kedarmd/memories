@@ -349,8 +349,8 @@ export class KnowledgeStore {
     const job = this.#job(projectId, jobId);
     const settings = this.#settings(projectId);
     const consent = this.#provider(projectId);
-    const selection = this.#db.prepare('SELECT provider,model,updated_at FROM executor_settings WHERE id=1 AND enabled=1').get() as {provider: string; model: string; updated_at: string} | undefined;
-    const selectionVersion = selection ? createHash('sha256').update(JSON.stringify([selection.provider, selection.model, selection.updated_at])).digest('hex') : null;
+    const selection = this.#db.prepare('SELECT provider,model FROM executor_settings WHERE id=1 AND enabled=1').get() as {provider: string; model: string} | undefined;
+    const selectionVersion = selection ? createHash('sha256').update(JSON.stringify([selection.provider, selection.model])).digest('hex') : null;
     const attempt = this.#db.prepare(`SELECT * FROM refresh_attempts WHERE job_id=? AND runner_id=?
       AND status='running' AND runner_active=1`).get(jobId, attemptId) as Runner | undefined;
     if (!job?.commit_id || !job.snapshot || !settings || !consent || consent.version !== job.provider_consent || !attempt ||

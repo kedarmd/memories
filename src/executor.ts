@@ -49,7 +49,7 @@ export async function synthesizeMemoryAnswer(dataRoot: string, model: string, pr
 }
 
 const MemoryChatInputSchema = z.object({
-  model: z.string().trim().min(1).max(160), projectId: z.string().min(1).max(120), selectionVersion: z.string().min(1).max(128), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u), question: z.string().trim().min(1).max(500),
+  model: z.string().trim().min(1).max(160), projectId: z.string().min(1).max(120), authorizationGeneration: z.string().min(1).max(128), attemptId: z.string().regex(/^chat_[a-f0-9-]{36}$/u), question: z.string().trim().min(1).max(500),
   records: z.array(z.object({ id: z.string().min(1).max(200), kind: z.string().min(1).max(40), text: z.string().min(1).max(2_000), citations: z.array(z.string().max(500)).max(5), evidenceState: z.string().max(200).optional() }).strict()).max(8),
 }).strict();
 
@@ -598,7 +598,7 @@ export async function runExecutorRunner(args: string[]): Promise<boolean> {
       try {
         const answer = await synthesizeMemoryAnswer(dataRoot, input.model, input.projectId, input.question, input.records, () => interrupted, () => {
           const selection = store.executorSelection();
-          if (!selection || selection.model !== input.model || selection.selectionVersion !== input.selectionVersion) {
+          if (!selection || selection.model !== input.model || store.executorAuthorizationGeneration() !== input.authorizationGeneration) {
             throw new Error('Global executor authorization changed before provider invocation');
           }
         }, input.attemptId);
