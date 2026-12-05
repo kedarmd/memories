@@ -67,6 +67,57 @@ test('rejects an untracked path, an incorrect blob, and a Git symlink', async (t
   }
 });
 
+test('reports source excerpts removed by the final provider prompt budget', async (t) => {
+  const { work, redact } = fixture(t);
+  const directory = 'x'.repeat(237);
+  mkdirSync(join(work.root, directory));
+  for (let index = 0; index < 16; index += 1) {
+    const filename = `${String(index).padStart(2, '0')}-${'y'.repeat(55)}.ts`;
+    writeFileSync(join(work.root, directory, filename), `// ${index}\n${'export const value = "supported evidence";\n'.repeat(16)}`);
+  }
+  execFileSync('git', ['add', '.'], { cwd: work.root });
+  execFileSync('git', ['commit', '-qm', 'large bounded prompt fixture'], { cwd: work.root });
+  const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work.root, encoding: 'utf8' }).trim();
+  const paths = execFileSync('git', ['ls-tree', '-r', '--name-only', commit], { cwd: work.root, encoding: 'utf8' }).trim().split('\n')
+    .filter((path) => path.startsWith(`${directory}/`));
+  const citations = paths.map((path) => ({ path, commit,
+    blob: execFileSync('git', ['rev-parse', `${commit}:${path}`], { cwd: work.root, encoding: 'utf8' }).trim() }));
+  const groups = ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb', 'cccccccccccccccc', 'dddddddddddddddd']
+    .map((id, index) => ({ id: `group_${id}`, paths: paths.slice(index * 4, index * 4 + 4) }));
+  const { manifest, bytes } = await buildRefreshProviderInput({ ...work, commit, paths: citations,
+    analysisGroups: groups, analysisGroupCount: groups.length, inventoryFileCount: paths.length }, redact);
+  const preBudgetSources: Array<{ path: string; blob: string; startLine: number; endLine: number; text: string }> = [];
+  for (let round = 0; round < 4; round += 1) for (let group = 0; group < 4; group += 1) {
+    const citation = citations[group * 4 + round]!;
+    const text = `// ${Number(citation.path.match(/\/(\d+)-/u)?.[1] ?? 0)}\n${'export const value = "supported evidence";\n'.repeat(16)}`.trimEnd();
+    const source = { ...citation, startLine: 1, endLine: text.split('\n').length, text };
+    if (Buffer.byteLength(JSON.stringify([...preBudgetSources, source])) <= MAX_REFRESH_INPUT_BYTES - 5_000) preBudgetSources.push(source);
+  }
+  const suppliedPaths = manifest.sources.map(({ path }) => path).sort();
+  assert.ok(manifest.omittedPaths?.length, 'the fixture must reach the final prompt-budget trimming loop');
+  assert.ok(Buffer.byteLength(JSON.stringify(preBudgetSources)) <= MAX_REFRESH_INPUT_BYTES - 5_000,
+    'the independently reconstructed selection fits the earlier 19 KB source cap');
+  assert.ok(preBudgetSources.some(({ path }) => manifest.omittedPaths?.includes(path)),
+    `final prompt trimming must remove a path that survived the earlier source cap (preselected=${preBudgetSources.length}, final=${manifest.sources.length}, bytes=${bytes})`);
+  assert.deepEqual(manifest.batchPaths, paths.slice().sort());
+  assert.deepEqual(manifest.omittedPaths, paths.filter((path) => !suppliedPaths.includes(path)).sort());
+  assert.deepEqual([...new Set(manifest.groups?.flatMap(({ paths: members }) => members) ?? [])].sort(), suppliedPaths);
+  assert.equal(manifest.coverage?.suppliedFiles, suppliedPaths.length);
+  assert.ok(bytes <= MAX_REFRESH_INPUT_BYTES);
+});
+
+test('discloses when the relevant existing-document index exceeds its 24-key bound', async (t) => {
+  const { citation, work, redact } = fixture(t);
+  const existingDocuments = Array.from({ length: 25 }, (_, index) => ({
+    documentKey: `topic-${String(index).padStart(2, '0')}`, parentId: null,
+    title: `Topic ${index}`, category: 'architecture' as const, markdown: 'Local-only body.', sourcePaths: ['billing.ts'],
+    revisionHash: 'a'.repeat(64),
+  }));
+  const { manifest } = await buildRefreshProviderInput({ ...work, paths: [citation('billing.ts')], existingDocuments }, redact);
+  assert.equal(manifest.existingDocuments?.length, 24);
+  assert.ok(manifest.omissions.some((note) => /existing-document index was shortened/u.test(note)));
+});
+
 test('validates supplied citation ranges and isolates historical observations, while preserving epistemic status', async (t) => {
   const { citation, work, redact } = fixture(t);
   work.paths.push(citation('second.ts'));

@@ -27,6 +27,7 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     };
     addSection('mine', 'refund', 'Payment refunds are settled through the card ledger.');
     addSection('mine', 'duplicate', 'Payment refunds are settled through the card ledger.');
+    addSection('mine', 'terrain-doc', 'Terrain generation uses a shared height function and samples a spawn point.');
     addSection('mine', 'stale', 'Refund routing rules.', 'older');
     addSection('mine', 'boilerplate', 'Tracked source at the cited Git commit. Lexical observations from the committed file.');
     addSection('other', 'refund', 'Refund routing belongs to a private project.');
@@ -64,7 +65,9 @@ test('knowledge search applies scope, lifecycle, freshness and lexical relevance
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'frobnicator' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'Where can I find the tracked source commit?' }).matches, []);
     assert.deepEqual(searchKnowledge(db, { ...request, query: 'observed' }).matches, []);
-    const sourceMatch = searchKnowledge(db, { projectId: 'mine', query: 'terrain generator' }, 'pinned').matches[0];
+    const terrainResults = searchKnowledge(db, { projectId: 'mine', query: 'terrain generator' }, 'pinned').matches;
+    const sourceMatch = terrainResults.find((match) => match.kind === 'source-observation');
+    assert.equal(terrainResults[0]?.kind, 'project-section', 'accepted documentation ranks before raw observations when both match');
     assert.equal(sourceMatch?.kind, 'source-observation');
     assert.equal(sourceMatch?.verification, 'deterministic-source-observation');
     assert.throws(() => searchKnowledge(db, { ...request, taskId: 'private' }), /scope/);

@@ -56,10 +56,10 @@ function CoverageSummary({ coverage, inventory, compact = false }: {
   const statuses = [
     { label: 'Inventory', value: `${coverage.inventory.eligibleFiles} of ${coverage.inventory.totalFiles} files`, status: inventoryStatus },
     { label: 'Provider input', value: providerStatus === 'none' ? 'No provider input' : `${coverage.providerInput.sourceFiles} files · ${coverage.providerInput.inputBytes.toLocaleString()} bytes`, status: providerStatus },
-    { label: 'Documentation', value: `${coverage.documentation.acceptedDocuments} accepted · ${coverage.documentation.citedFiles}/${coverage.documentation.totalEligibleFiles} cited`, status: docStatus },
+    { label: 'Documentation', value: `${coverage.documentation.acceptedDocuments} accepted · ${coverage.documentation.citedFiles}/${coverage.documentation.totalEligibleFiles} inventoried files cited`, status: docStatus },
     { label: 'Review & verification', value: `${coverage.verification.humanAcceptedDocuments} accepted · ${coverage.verification.sourceValidatedDocuments} source-validated · ${coverage.verification.proposedDocuments} proposed`, status: verificationStatus },
   ];
-  const omissions = [...coverage.inventory.omissions, ...coverage.providerInput.omissions];
+  const omissions = [...coverage.inventory.omissions, ...coverage.providerInput.omissions, ...coverage.documentation.omissions];
   return <section className={`coverage-summary${compact ? ' compact' : ''}`} aria-label="Knowledge coverage">
     <div className="coverage-heading"><strong>Coverage</strong><span className="small-meta">Inventory, model input, documents and review are tracked separately.</span></div>
     <div className="coverage-grid">{statuses.map((item) => <div className="coverage-cell" key={item.label}>
@@ -133,8 +133,8 @@ function RefreshEvidence({ job, compact = false }: { job: RefreshActivity; compa
 type StoredReviewSnapshot = { commit: string; base: string | null; mode: string; coverage: string; notes: string[]; inventoryFiles?: number; sections?: Array<{
   id: string; title?: string; category: string; markdown: string; citation: ProjectSection['citation']; citations?: NonNullable<ProjectSection['citations']>;
 }> };
-type ProposedTopic = { id: string; parentId: string | null; documentKey?: string; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']> };
-type StoredReviewProposal = { status: string; coverage?: KnowledgeCoverage; sections: Array<{ documentKey?: string; parentKey?: string | null; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']> }>; observations: Array<{
+type ProposedTopic = { id: string; parentId: string | null; documentKey?: string; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']>; previous?: StoredReviewProposal['sections'][number]['previous'] };
+type StoredReviewProposal = { status: string; coverage?: KnowledgeCoverage; sections: Array<{ documentKey?: string; parentKey?: string | null; title: string; category: string; markdown: string; citations: NonNullable<ProjectSection['citations']>; previous?: { title: string; markdown: string; sourcePaths: string[]; citations: ReviewCitation[]; omittedSourcePaths: string[] } }>; observations: Array<{
   proposalId: string; explanation: string; citations: NonNullable<ProjectSection['citations']>;
 }>; uncertainties: string[] };
 
@@ -165,7 +165,7 @@ function ReviewEvidence({ snapshotText, proposalText }: { snapshotText: string |
     {proposal && <details><summary>Proposed documentation · {proposal.sections.length} topic{proposal.sections.length === 1 ? '' : 's'} · {proposal.status} · not published</summary>
       <p className="small-meta">This proposal is unverified. Check each source reference and uncertainty before deciding; citation presence does not prove a claim.</p>
       {proposal.coverage && <CoverageSummary coverage={proposal.coverage} inventory={undefined} compact/>}
-      <div className="review-topic-tree">{buildTopicTree(proposalTopics).map(({ item, children }) => <ProposalTopic key={item.id} item={item} children={children}/>)}</div>
+      <div className="review-topic-tree">{buildTopicTree(proposalTopics).map(({ item, children }) => <ProposalTopic key={item.id} item={item} children={children} previous={item.previous}/>)}</div>
       {proposal.observations.map((observation) => <article className="result-card" key={observation.proposalId}><h3 className="result-title">Reconciliation note · {observation.proposalId}</h3><p className="result-text">{observation.explanation}</p><ReviewCitations citations={observation.citations}/></article>)}
       {proposal.uncertainties.map((uncertainty, index) => <p className="callout" key={`proposal-uncertainty-${index}`}><CircleHelp size={13}/><span>{uncertainty}</span></p>)}
     </details>}
@@ -173,11 +173,16 @@ function ReviewEvidence({ snapshotText, proposalText }: { snapshotText: string |
   </div>;
 }
 
-function ProposalTopic({ item, children }: { item: ProposedTopic; children: TopicNode<ProposedTopic>[] }) {
+function ProposalTopic({ item, children, previous }: { item: ProposedTopic; children: TopicNode<ProposedTopic>[]; previous?: StoredReviewProposal['sections'][number]['previous'] }) {
   return <div className="proposal-topic"><details>
     <summary><span>{sectionTitle(item)}</span><span className="doc-item-meta">{categoryLabels[item.category] ?? item.category} · {item.citations?.length ?? 0} citations</span></summary>
-    <article className="proposal-topic-body"><p className="result-text">{item.markdown}</p><ReviewCitations citations={item.citations}/></article>
-    {children.length > 0 && <div className="proposal-topic-children">{children.map((child) => <ProposalTopic key={child.item.id} item={child.item} children={child.children}/>)}</div>}
+    <article className="proposal-topic-body"><p className="result-text">{item.markdown}</p><ReviewCitations citations={item.citations}/>
+      {previous && <details open className="reconciliation-previous"><summary>Existing accepted version · accepting replaces this text and its citations</summary>
+        <p className="result-text">{previous.markdown}</p><ReviewCitations citations={previous.citations}/>
+        {previous.omittedSourcePaths.length > 0 && <p className="callout"><CircleHelp size={13}/><span>These prior source paths are not cited by the proposed replacement: {previous.omittedSourcePaths.join(', ')}.</span></p>}
+      </details>}
+    </article>
+    {children.length > 0 && <div className="proposal-topic-children">{children.map((child) => <ProposalTopic key={child.item.id} item={child.item} children={child.children} previous={child.item.previous}/>)}</div>}
   </details></div>;
 }
 

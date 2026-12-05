@@ -176,6 +176,8 @@ h3 { margin: 0; font-size: 13px; line-height: 1.4; font-weight: 600; }
 .proposal-topic-body { padding: 0 11px 10px; }
 .proposal-topic-body .result-text { display: block; -webkit-line-clamp: unset; overflow: visible; }
 .proposal-topic-children { display: grid; gap: 5px; margin: 5px 0 5px 13px; padding-left: 9px; border-left: 1px solid #34443a; }
+.reconciliation-previous { margin-top: 10px; border-left: 2px solid #b99d5b; padding: 7px 9px; background: #1c1b16; border-radius: 4px; }
+.reconciliation-previous > summary { color: #e3ca8c; font-size: 10px; cursor: pointer; }
 .attempt-list { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
 .attempt-list > strong { color: #c5d1c9; font-weight: 550; }
 .attempt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; }

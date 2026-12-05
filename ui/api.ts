@@ -8,7 +8,7 @@ export type ProjectSection = {
 export type KnowledgeCoverage = {
   inventory: { status: 'complete' | 'partial' | 'unknown'; eligibleFiles: number; totalFiles: number; omissions: string[] };
   providerInput: { status: 'none' | 'complete' | 'partial'; sourceFiles: number; inputBytes: number; omissions: string[] };
-  documentation: { status: 'none' | 'partial' | 'complete'; acceptedDocuments: number; citedFiles: number; totalEligibleFiles: number };
+  documentation: { status: 'none' | 'partial'; acceptedDocuments: number; citedFiles: number; totalEligibleFiles: number; omissions: string[] };
   verification: { status: 'none' | 'partial' | 'complete'; sourceValidatedDocuments: number; humanAcceptedDocuments: number; proposedDocuments: number };
 };
 export type InventorySummary = { eligibleFiles: number; totalFiles: number; observations: number };

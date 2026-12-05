@@ -120,7 +120,15 @@ export function searchKnowledge(db: Database.Database, raw: unknown, currentPrim
           },
         };
       }),
-    ].sort((a, b) => a.lexical - b.lexical || (a.item.id < b.item.id ? -1 : Number(a.item.id > b.item.id)));
+    ].sort((a, b) => {
+      const aObservation = a.item.kind === 'source-observation';
+      const bObservation = b.item.kind === 'source-observation';
+      if (aObservation !== bObservation) {
+        const other = aObservation ? b.item : a.item;
+        if (other.kind === 'project-section') return aObservation ? 1 : -1;
+      }
+      return a.lexical - b.lexical || (a.item.id < b.item.id ? -1 : Number(a.item.id > b.item.id));
+    });
 
     const matches: Array<(typeof ranked)[number]['item']> = [];
     const seen = new Set<string>();

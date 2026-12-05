@@ -232,8 +232,8 @@ test('migration separates legacy source inventory while preserving accepted docu
   assert.deepEqual(inspect.prepare('SELECT path,markdown FROM knowledge_inventory WHERE project_id=?').all('upgrade'), [
     { path, markdown: '### src/index.ts\n\n- Main entry point.' },
   ]);
-  assert.deepEqual(inspect.prepare('SELECT id,markdown,document_key,title FROM knowledge_sections WHERE project_id=?').all('upgrade'), [
-    { id: 'accepted-overview', markdown: accepted, document_key: 'accepted-overview', title: 'Application overview' },
+  assert.deepEqual(inspect.prepare('SELECT id,markdown,document_key,title,source_paths FROM knowledge_sections WHERE project_id=?').all('upgrade'), [
+    { id: 'accepted-overview', markdown: accepted, document_key: 'accepted-overview', title: 'Application overview', source_paths: JSON.stringify([path]) },
   ]);
   assert.equal((inspect.prepare('SELECT count(*) AS count FROM knowledge_fts WHERE section_id=?').get(legacyId) as { count: number }).count, 0);
   assert.equal((inspect.prepare('SELECT count(*) AS count FROM knowledge_inventory_fts WHERE path=?').get(path) as { count: number }).count, 1);
@@ -323,6 +323,8 @@ test('stored browser freshness surfaces a configured branch change without check
   store.knowledge.configure({ ...scope, branch: 'other' });
   const changed = store.knowledge.inspectStored(scope);
   assert.equal(changed.freshness, 'primary-branch-changed');
+  assert.equal(changed.coverage.inventory.status, 'partial');
+  assert.ok(changed.coverage.inventory.omissions.some((note) => /last verified branch/u.test(note)));
   assert.ok(changed.sections.every((section) => section.freshness === 'primary-branch-changed'));
 });
 

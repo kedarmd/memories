@@ -10,13 +10,15 @@ const MAX_FILE_EXCERPT_LINES = 85;
 
 const manifestSchema = z.object({
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u),
-  sources: z.array(refreshCitation.extend({ redactedSha256: z.string().regex(/^[a-f0-9]{64}$/u) })).min(1).max(16),
+  sources: z.array(refreshCitation.extend({ redactedSha256: z.string().regex(/^[a-f0-9]{64}$/u) })).max(16),
   decisions: z.array(z.object({ proposalId: z.string().min(1).max(200), paths: z.array(z.string().min(1).max(300)).min(1).max(16), redactedSha256: z.string().regex(/^[a-f0-9]{64}$/u) }).strict()).max(10),
   groups: z.array(z.object({ id: z.string().regex(/^group_[a-f0-9]{16}$/u), paths: z.array(z.string().min(1).max(300)).min(1).max(16) }).strict()).max(4).optional(),
+  batchPaths: z.array(z.string().min(1).max(300)).max(240).optional(),
+  omittedPaths: z.array(z.string().min(1).max(300)).max(240).optional(),
   existingDocuments: z.array(z.object({ documentKey: z.string().min(1).max(120), redactedSha256: z.string().regex(/^[a-f0-9]{64}$/u), revisionHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() }).strict()).max(24).optional(),
   coverage: z.object({ inventoryFiles: z.number().int().nonnegative(), inventoryGroups: z.number().int().nonnegative(), suppliedGroups: z.number().int().nonnegative(), suppliedFiles: z.number().int().nonnegative() }).strict().optional(),
   omissions: z.array(z.string().max(250)).max(8),
-  inputBytes: z.number().int().positive().max(MAX_REFRESH_INPUT_BYTES),
+  inputBytes: z.number().int().nonnegative().max(MAX_REFRESH_INPUT_BYTES),
 }).strict();
 
 export type RefreshManifest = z.infer<typeof manifestSchema>;
@@ -75,6 +77,19 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
       sources.some((source) => source.endLine < (evidence.sources.find((entry) => entry.path === source.path)?.text.trimEnd().split(/\r?\n/u).length ?? 0))) {
     omissions.push('Some source text was omitted under the excerpt, redaction, or line bounds.');
   }
+  if (!sources.length) {
+    const batchPaths = [...new Set(work.paths.map(({ path }) => path))];
+    const omittedPaths = batchPaths;
+    const note = 'No source excerpt in this selected batch was eligible for provider input; these paths remain uncovered.';
+    return { prompt: '', bytes: 0, manifest: manifestSchema.parse({
+      commit: work.commit, sources: [], groups: [], batchPaths, omittedPaths,
+      decisions: [], existingDocuments: [],
+      coverage: { inventoryFiles: work.inventoryFileCount ?? work.paths.length,
+        inventoryGroups: work.analysisGroupCount ?? work.analysisGroups?.length ?? deriveAnalysisGroups(work.paths.map(({ path }) => path)).length,
+        suppliedGroups: 0, suppliedFiles: 0 },
+      omissions: [...new Set([...omissions, note])].slice(0, 8), inputBytes: 0,
+    }) };
+  }
   const allGroups = work.analysisGroups ?? deriveAnalysisGroups(work.paths.map(({ path }) => path));
   if (work.inventoryFileCount !== undefined && work.inventoryFileCount > work.paths.length) {
     omissions.push(`This bounded batch includes ${work.paths.length} pinned paths from an inventory of ${work.inventoryFileCount}; other paths are outside this batch.`);
@@ -107,11 +122,12 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
   if (selected.length !== sources.length) omissions.push('The provider input byte limit was reached.');
   if (!selected.length) throw new Error('No bounded pinned repository source is eligible for provider analysis.');
 
-  const suppliedPaths = new Set(selected.map(({ path }) => path));
-  const groups = allGroups.flatMap((group) => {
-    const paths = group.paths.filter((path) => suppliedPaths.has(path));
-    return paths.length ? [{ id: group.id, paths }] : [];
+  let suppliedPaths = new Set(selected.map(({ path }) => path));
+  const groupsFor = (paths: Set<string>) => allGroups.flatMap((group) => {
+    const members = group.paths.filter((path) => paths.has(path));
+    return members.length ? [{ id: group.id, paths: members }] : [];
   });
+  let groups = groupsFor(suppliedPaths);
   const existingDocuments = (work.existingDocuments ?? []).slice(0, 24).map(({ documentKey, parentId }) => ({
     documentKey, parentKey: parentId,
   }));
@@ -129,6 +145,8 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
     commit: work.commit, sources: selected, groups, existingDocuments, decisions, omissions,
     coverage: { inventoryFiles: work.inventoryFileCount ?? work.paths.length, inventoryGroups: work.analysisGroupCount ?? allGroups.length, suppliedGroups: groups.length, suppliedFiles: selected.length },
   };
+  const boundedDocumentCount = input.existingDocuments.length;
+  const boundedDecisionCount = input.decisions.length;
   let prompt = `${INSTRUCTIONS}\n${JSON.stringify(input)}`;
   while (Buffer.byteLength(prompt) > MAX_REFRESH_INPUT_BYTES && (input.existingDocuments.length || input.decisions.length || selected.length > 1)) {
     if (input.existingDocuments.length) input.existingDocuments.pop();
@@ -145,15 +163,53 @@ Promise<{ prompt: string; manifest: RefreshManifest; bytes: number }> {
     prompt = `${INSTRUCTIONS}\n${JSON.stringify(input)}`;
   }
   if (Buffer.byteLength(prompt) > MAX_REFRESH_INPUT_BYTES) throw new Error('One bounded source excerpt exceeds the provider input limit.');
+  suppliedPaths = new Set(selected.map(({ path }) => path));
+  groups = groupsFor(suppliedPaths);
+  input.groups = groups;
+  const previousDecisionCount = input.decisions.length;
+  input.decisions = input.decisions.flatMap((decision) => {
+    const paths = decision.paths.filter((path) => suppliedPaths.has(path));
+    return paths.length ? [{ ...decision, paths }] : [];
+  });
+  if (input.decisions.length < previousDecisionCount) omissions.push('Some historical proposal references were dropped when source excerpts were trimmed to fit the provider input bound.');
+  input.coverage.suppliedGroups = groups.length;
+  input.coverage.suppliedFiles = selected.length;
   if (input.existingDocuments.length < (work.existingDocuments?.length ?? 0)) omissions.push('The existing-document index was shortened to fit the provider input bound.');
   if (selected.length < sources.length && !omissions.includes('The provider input byte limit was reached.')) omissions.push('The provider input byte limit was reached.');
-  // Keep omission messages in the actual prompt, and make the recorded byte count exact.
-  input.omissions = [...new Set(omissions)].slice(0, 8);
-  prompt = `${INSTRUCTIONS}\n${JSON.stringify(input)}`;
-  if (Buffer.byteLength(prompt) > MAX_REFRESH_INPUT_BYTES) throw new Error('Provider refresh metadata exceeds the bounded input limit.');
+  const batchPaths = [...new Set(work.paths.map(({ path }) => path))];
+  let omittedPaths = batchPaths.filter((path) => !suppliedPaths.has(path));
+  while (true) {
+    input.omissions = [...new Set([
+      ...omissions,
+      ...(input.existingDocuments.length < boundedDocumentCount ? ['The existing-document index was shortened to fit the provider input bound.'] : []),
+      ...(input.decisions.length < boundedDecisionCount ? ['Some historical proposal references were dropped when source excerpts were trimmed to fit the provider input bound.'] : []),
+      ...(selected.length < sources.length && !omissions.includes('The provider input byte limit was reached.')
+        ? ['The provider input byte limit was reached.'] : []),
+      ...(omittedPaths.length ? [`${omittedPaths.length} selected batch path${omittedPaths.length === 1 ? ' was' : 's were'} omitted before provider input and remain uncovered.`] : []),
+    ])].slice(0, 8);
+    prompt = `${INSTRUCTIONS}\n${JSON.stringify(input)}`;
+    if (Buffer.byteLength(prompt) <= MAX_REFRESH_INPUT_BYTES) break;
+    if (input.existingDocuments.length) input.existingDocuments.pop();
+    else if (input.decisions.length) input.decisions.pop();
+    else if (selected.length > 1) {
+      selected = selected.slice(0, -1);
+      suppliedPaths = new Set(selected.map(({ path }) => path));
+      groups = groupsFor(suppliedPaths);
+      input.sources = selected;
+      input.groups = groups;
+      input.decisions = input.decisions.flatMap((decision) => {
+        const paths = decision.paths.filter((path) => suppliedPaths.has(path));
+        return paths.length ? [{ ...decision, paths }] : [];
+      });
+      input.coverage.suppliedGroups = groups.length;
+      input.coverage.suppliedFiles = selected.length;
+      omittedPaths = batchPaths.filter((path) => !suppliedPaths.has(path));
+    } else throw new Error('Provider refresh metadata exceeds the bounded input limit.');
+  }
   const bytes = Buffer.byteLength(prompt);
   const manifest = manifestSchema.parse({
     commit: input.commit, omissions: input.omissions, inputBytes: bytes, groups: input.groups,
+    batchPaths, omittedPaths,
     coverage: input.coverage,
     existingDocuments: input.existingDocuments.map((doc, index) => ({
       documentKey: doc.documentKey, redactedSha256: createHash('sha256').update(JSON.stringify(doc)).digest('hex'),

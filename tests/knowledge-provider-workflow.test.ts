@@ -10,7 +10,8 @@ import { SharedCoreClient } from '../src/shared-core.ts';
 
 type RefreshRequest = { jobId: string; status: string };
 type RefreshResult = RefreshRequest & {
-  providerProposal?: { status: string; observations: Array<{ proposalId: string; explanation: string }> };
+  error?: string | null;
+  providerProposal?: { status: string; sections?: Array<{ documentKey?: string; previous?: { markdown: string; omittedSourcePaths: string[] } }>; observations: Array<{ proposalId: string; explanation: string }> };
   attempts: Array<{ manifest?: string | null }>;
 };
 
@@ -54,11 +55,12 @@ const marker='Pinned source evidence and accepted-document index follow as JSON 
 const index=prompt.lastIndexOf(marker);
 if (index < 0) process.exit(9);
 const input=JSON.parse(prompt.slice(index+marker.length));
-const source=input.sources.find(({path})=>path==='billing.ts');
-if (!source || !source.text.includes('fixturePinnedBilling') || !source.text.includes('REDACTED')) process.exit(10);
+const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
+const moduleSources=mode==='multi-batch' ? input.sources.filter(({path})=>path.startsWith('module-')) : [];
+const source=mode==='multi-batch' ? moduleSources[0] : input.sources.find(({path})=>path==='billing.ts');
+if (!source || (mode==='multi-batch' ? !source.text.includes('fixtureModule') : !source.text.includes('fixturePinnedBilling') || !source.text.includes('REDACTED'))) process.exit(10);
 if (input.sources.some(({path})=>path==='.env') || prompt.includes('fixtureDirtyBilling') ||
     prompt.includes(${JSON.stringify(secret)}) || prompt.includes(${JSON.stringify(checkpointText)})) process.exit(11);
-const mode=readFileSync(${JSON.stringify(behavior)}, 'utf8');
 if (mode === 'scoped' && input.sources.some(({path})=>path!=='billing.ts')) process.exit(14);
 if (mode === 'forged' && input.decisions.length) process.exit(12);
 const decision=input.decisions.find(({proposalId})=>proposalId===${JSON.stringify(decisionProposalId)});
@@ -70,8 +72,13 @@ renameSync(signalPath+'.tmp', signalPath);
 if (mode === 'block' || mode === 'crash') await delay(30_000);
 const cite={path:source.path, blob:source.blob, startLine:source.startLine,
   endLine:mode==='forged' ? source.endLine+1_000_000 : source.startLine};
-const proposal={status:'proposed-unverified', sections:[{documentKey:'billing-overview',parentKey:null,title:'Billing overview', category:'business',
-  markdown:'Invoice lifecycle uses the billing gateway in the committed implementation.', citations:[cite]}],
+const priorTopic=mode==='multi-batch' && input.existingDocuments?.some(({documentKey})=>documentKey==='module-overview');
+const documentKey=mode==='multi-batch' ? priorTopic || source.path==='module-000.ts' ? 'module-overview' : source.path.replace(/[^a-z0-9]+/giu,'-').toLowerCase() : 'billing-overview';
+const second=moduleSources[1];
+const citations=mode==='multi-batch' && !priorTopic && source.path==='module-000.ts' && second
+  ? [cite,{path:second.path,blob:second.blob,startLine:second.startLine,endLine:second.startLine}] : [cite];
+const proposal={status:'proposed-unverified', sections:[{documentKey,parentKey:null,title:mode==='multi-batch' ? source.path : 'Billing overview', category:'business',
+  markdown:mode==='multi-batch' ? priorTopic ? 'Updated using one changed module only.' : source.path==='module-000.ts' ? 'Cross-file module overview from two source files.' : 'This module exports one fixture function.' : 'Invoice lifecycle uses the billing gateway in the committed implementation.', citations}],
   observations:mode==='semantic' ? [{proposalId:decision.proposalId,
     explanation:'The pinned invoice flag is false, which may conflict with the prior invoice requirement.',
     citations:[cite]}] : [],uncertainties:[]};
@@ -165,6 +172,19 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.equal((await client.call('refresh-inspect', { ...scope, jobId: scoped.jobId }) as RefreshResult).status, 'completed');
   assert.equal((await client.call('knowledge-inspect', scope) as { verifiedCommit: string | null }).verifiedCommit, verifiedBeforeScoped,
     'accepting a scoped proposal does not advance the whole-repository verified marker');
+  const scopedKnowledge = await client.call('knowledge-inspect', scope) as { coverage: {
+    inventory: { status: string; eligibleFiles: number; totalFiles: number };
+    providerInput: { status: string; sourceFiles: number };
+    documentation: { status: string; citedFiles: number; totalEligibleFiles: number };
+    verification: { status: string; proposedDocuments: number };
+  } };
+  assert.equal(scopedKnowledge.coverage.inventory.status, 'complete');
+  assert.equal(scopedKnowledge.coverage.inventory.eligibleFiles, 2);
+  assert.equal(scopedKnowledge.coverage.inventory.totalFiles, 2);
+  assert.equal(scopedKnowledge.coverage.providerInput.status, 'partial');
+  assert.equal(scopedKnowledge.coverage.documentation.status, 'partial', 'file citation counts never claim semantic documentation is complete');
+  assert.equal(scopedKnowledge.coverage.documentation.totalEligibleFiles, 2);
+  assert.equal(scopedKnowledge.coverage.verification.proposedDocuments, 0, 'accepted proposals stop counting as open proposals');
   assert.match(JSON.stringify(await client.call('knowledge-search', { ...scope, query: 'invoice lifecycle' })), /human-review/);
 
   const enqueue = () => client.call('refresh-enqueue', providerInput) as Promise<RefreshRequest>;
@@ -210,6 +230,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const accepted = JSON.stringify(await client.call('knowledge-search', query));
   assert.match(accepted, /Invoice lifecycle uses the billing gateway/);
   assert.match(accepted, /human-review/);
+  assert.equal((await client.call('knowledge-inspect', scope) as { coverage: { verification: { proposedDocuments: number } } }).coverage.verification.proposedDocuments, 0);
   const exhausted = await terminal(await enqueue());
   assert.equal(exhausted.status, 'completed', 'a subsequent same-pin refresh records that no unprocessed provider input remains');
   assert.equal(existsSync(received), true, 'the exhausted batch does not invoke the provider again');
@@ -258,14 +279,105 @@ writeFileSync(output,JSON.stringify(proposal));
   assert.deepEqual(reconciled.providerProposal?.observations.map(({ proposalId }) => proposalId), [decisionProposalId]);
   assert.match(reconciled.providerProposal?.observations[0]?.explanation ?? '', /may conflict/);
   assert.doesNotMatch(JSON.stringify(reconciled.attempts), /Historically the billing service/);
-  assert.equal(await verifiedCommit(), first);
-  assert.match(JSON.stringify(await client.call('task-load', task)), new RegExp(historical.id));
   await client.call('knowledge-review', {
-    ...scope, reviewId: reconciled.jobId, resolution: 'dismiss', rationale: 'Keep the decision pending further verification.',
+    ...scope, reviewId: reconciled.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+    rationale: 'Reviewed the changed billing source and its historical decision observation.',
   });
+  const verifiedAfterSemantic = await verifiedCommit();
+  assert.ok(verifiedAfterSemantic && verifiedAfterSemantic !== first);
+
+  const modulePaths = Array.from({ length: 20 }, (_, index) => `module-${String(index).padStart(3, '0')}.ts`);
+  for (const [index, path] of modulePaths.entries()) writeFileSync(join(repo, path), `export const fixtureModule${index} = ${index};\n`);
+  writeFileSync(join(repo, 'a-token.ts'), 'export const fixtureUnshared = true;\n');
+  git('add', ...modulePaths, 'a-token.ts');
+  git('commit', '-m', 'Add bounded provider modules');
+  writeFileSync(behavior, 'multi-batch');
+  const covered = new Set<string>();
+  for (let batch = 0; batch < 3 && covered.size < modulePaths.length; batch += 1) {
+    const request = await client.call('refresh-enqueue', { ...providerInput, paths: modulePaths }) as RefreshRequest;
+    const review = await terminal(request);
+    assert.equal(review.status, 'review-required', JSON.stringify(review));
+    const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as { batchPaths?: string[]; omittedPaths?: string[] };
+    assert.ok(manifest.batchPaths?.length && manifest.batchPaths.length <= 16);
+    assert.deepEqual(manifest.omittedPaths, []);
+    for (const path of manifest.batchPaths) assert.ok(!covered.has(path), `batch repeated ${path}`);
+    manifest.batchPaths.forEach((path) => covered.add(path));
+    await client.call('knowledge-review', {
+      ...scope, reviewId: request.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+      rationale: `Reviewed bounded explicit-source batch ${batch + 1}.`,
+    });
+    assert.equal((await inspect(request)).status, 'completed');
+  }
+  assert.equal(covered.size, modulePaths.length, 'repeated refreshes advance across the same explicit path scope');
+  assert.equal((await client.call('knowledge-inspect', scope) as { verifiedCommit: string | null }).verifiedCommit, verifiedAfterSemantic,
+    'accepting scoped batches never advances the whole-repository verified marker');
+
+  const irrelevantDb = new Database(join(root, 'memories.sqlite'));
+  const architectureBlob = git('rev-parse', 'HEAD:architecture.ts');
+  const architectureCitation = { commit: git('rev-parse', 'HEAD'), path: 'architecture.ts', blob: architectureBlob };
+  const filler = irrelevantDb.prepare(`INSERT INTO knowledge_sections(project_id,id,document_key,title,parent_id,source_paths,category,markdown,citation,review_evidence)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`);
+  for (let index = 0; index < 30; index += 1) {
+    const key = `irrelevant-topic-${String(index).padStart(2, '0')}`;
+    filler.run(scope.projectId, key, key, key, null, JSON.stringify(['architecture.ts']), 'architecture',
+      `### ${key}\n\nUnrelated accepted topic.`, JSON.stringify(architectureCitation),
+      JSON.stringify({ method: 'human-review', reviewer: 'fixture-reviewer', rationale: 'Fixture seed.', jobId: `seed-${index}`,
+        citations: [{ ...architectureCitation, startLine: 1, endLine: 1 }] }));
+  }
+  irrelevantDb.close();
+
+  writeFileSync(join(repo, 'module-000.ts'), 'export const fixtureModule0 = 100;\n');
+  symlinkSync('module-001.ts', join(repo, 'unsupported.ts'));
+  git('add', 'module-000.ts', 'unsupported.ts');
+  git('commit', '-m', 'Change one module and add unsupported path');
+  const unscopedCovered = new Set<string>();
+  for (let batch = 0; batch < 2; batch += 1) {
+    const request = await enqueue();
+    const review = await terminal(request);
+    assert.equal(review.status, 'review-required', JSON.stringify(review));
+    const manifest = JSON.parse(review.attempts.find(({ manifest }) => manifest)?.manifest ?? '{}') as {
+      batchPaths?: string[]; omittedPaths?: string[]; existingDocuments?: Array<{ documentKey: string }>;
+    };
+    assert.ok(manifest.batchPaths?.length);
+    if (batch === 0) {
+      assert.ok(manifest.batchPaths.includes('a-token.ts'));
+      assert.deepEqual(manifest.omittedPaths, ['a-token.ts'], 'a path excluded from provider input does not block eligible later paths');
+      assert.ok(manifest.batchPaths.includes('module-000.ts'));
+      assert.ok(manifest.existingDocuments?.some(({ documentKey }) => documentKey === 'module-overview'),
+        'reconciliation considers the relevant document even after 30 unrelated topics');
+      assert.ok(manifest.existingDocuments?.every(({ documentKey }) => !documentKey.startsWith('irrelevant-topic-')),
+        'unrelated accepted topics do not crowd relevant keys out of the bounded review index');
+    } else assert.ok(!manifest.batchPaths.includes('a-token.ts'), 'accepted omission receipt advances past the ineligible path');
+    manifest.batchPaths.forEach((path) => unscopedCovered.add(path));
+    if (batch === 0) {
+      const replacement = review.providerProposal?.sections?.find(({ documentKey }) => documentKey === 'module-overview') as {
+        previous?: { markdown: string; omittedSourcePaths: string[] };
+      } | undefined;
+      assert.equal(replacement?.previous?.markdown, '### module-000.ts\n\nCross-file module overview from two source files.', JSON.stringify(review));
+      assert.ok(replacement?.previous?.omittedSourcePaths.includes('module-001.ts'),
+        'the review makes the previously cited cross-file evidence that is not in the replacement visible');
+      const reviewCard = (await client.call('knowledge-inspect', scope) as { reviews: Array<{ id: string; providerProposal: string | null }> }).reviews
+        .find(({ id }) => id === request.jobId);
+      assert.ok(JSON.parse(reviewCard?.providerProposal ?? '{}').sections[0]?.previous,
+        'the browser review payload carries the prior accepted version for side-by-side inspection');
+    }
+    await client.call('knowledge-review', {
+      ...scope, reviewId: request.jobId, resolution: 'accept', reviewer: 'fixture-reviewer',
+      rationale: `Reviewed incremental repository batch ${batch + 1}.`,
+    });
+    assert.equal((await inspect(request)).status, 'completed');
+  }
+  assert.ok(unscopedCovered.has('module-000.ts'));
+  const beforeExhausted = readFileSync(received, 'utf8');
+  const exhaustedPartial = await terminal(await enqueue());
+  assert.equal(exhaustedPartial.status, 'completed', JSON.stringify(exhaustedPartial));
+  assert.match(exhaustedPartial.error ?? '', /Evidence coverage is partial/u);
+  assert.equal(readFileSync(received, 'utf8'), beforeExhausted, 'the partial terminal batch does not invoke the provider again');
+  assert.equal(await verifiedCommit(), verifiedAfterSemantic, 'partial inventory batches do not advance the verified inventory marker');
+  assert.match(JSON.stringify(await client.call('task-load', task)), new RegExp(historical.id));
 
   writeFileSync(behavior, 'block');
-  const running = await enqueue();
+  const running = await client.call('refresh-enqueue', { ...providerInput, paths: ['billing.ts'] }) as RefreshRequest;
   await waitFor(async () => {
     const current = JSON.parse(readFileSync(received, 'utf8')) as { mode: string };
     return current.mode === 'block' ? current : undefined;
@@ -300,7 +412,7 @@ writeFileSync(output,JSON.stringify(proposal));
   });
   await configure(true, 'replacement-global-model');
   writeFileSync(behavior, 'crash');
-  const interrupted = await enqueue();
+  const interrupted = await client.call('refresh-enqueue', { ...providerInput, paths: ['billing.ts'] }) as RefreshRequest;
   const { pid: providerPid } = await waitFor(async () => {
     const current = JSON.parse(readFileSync(received, 'utf8')) as { mode: string; pid?: number };
     return current.mode === 'crash' && current.pid ? { pid: current.pid } : undefined;
@@ -315,7 +427,7 @@ writeFileSync(output,JSON.stringify(proposal));
   const recovered = await terminal(interrupted);
   assert.equal(recovered.status, 'review-required', JSON.stringify(recovered));
   assert.ok(!recovered.providerProposal, 'core restart never publishes or automatically reruns an interrupted provider attempt');
-  assert.equal(await verifiedCommit(), first);
+  assert.equal(await verifiedCommit(), verifiedAfterSemantic);
   await waitFor(async () => {
     try {
       const stat = readFileSync(`/proc/${providerPid}/stat`, 'utf8');
@@ -326,6 +438,19 @@ writeFileSync(output,JSON.stringify(proposal));
     }
     return undefined;
   }, 'orphaned provider process cleanup');
+
+  writeFileSync(behavior, 'multi-batch');
+  const staleProposal = await terminal(await client.call('refresh-enqueue', {
+    ...scope, mode: 'provider', paths: ['module-002.ts'],
+  }) as RefreshRequest);
+  assert.equal(staleProposal.status, 'review-required', JSON.stringify(staleProposal));
+  await client.call('refresh-configure', { ...scope, branch: 'other-project' });
+  const staleReview = await client.call('refresh-inspect', { ...scope, jobId: staleProposal.jobId }) as {
+    providerProposal?: { coverage?: { inventory: { status: string; omissions: string[] } } };
+  } | null;
+  const staleCoverage = staleReview?.providerProposal?.coverage;
+  assert.equal(staleCoverage?.inventory.status, 'partial');
+  assert.ok(staleCoverage?.inventory.omissions.some((note) => /last verified branch/u.test(note)));
 
   const moved = `${repo}-moved`;
   renameSync(repo, moved);

@@ -358,7 +358,7 @@ async function executeCodex(options: {
   attemptId: string;
   model: string;
   schema: z.ZodType;
-  prepare: (workspace: string) => PreparedInvocation | Promise<PreparedInvocation>;
+  prepare: (workspace: string) => PreparedInvocation | null | Promise<PreparedInvocation | null>;
   cancelled?: () => boolean;
 }): Promise<void> {
   const temp = join(options.dataRoot, `.memories-extraction-${options.attemptId}`);
@@ -368,6 +368,7 @@ async function executeCodex(options: {
     const workspace = join(temp, 'workspace');
     mkdirSync(workspace, { mode: 0o700 });
     const input = await options.prepare(workspace);
+    if (!input) return;
     freezeTree(workspace);
     if (Buffer.byteLength(input.prompt) > MAX_EXTRACTION_INPUT_BYTES + 4_000) throw new Error('Executor prompt exceeds input byte bound');
     if (options.cancelled?.()) throw new Error('Executor request was cancelled before provider invocation');
@@ -513,6 +514,10 @@ async function codexRefresh(store: MemoriesStore, jobId: string, attemptId: stri
     dataRoot: store.dataRoot, attemptId, model: work.model, schema: refreshProposal,
     prepare: async () => {
       const input = await buildRefreshProviderInput(work, redactExtractionText);
+      if (input.manifest.sources.length === 0) {
+        store.knowledge.skipProviderBatch(work, input.manifest);
+        return null;
+      }
       return {
         prompt: input.prompt,
         authorize: () => store.knowledge.authorizeProvider(work, input.manifest),
