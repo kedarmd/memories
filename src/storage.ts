@@ -10,7 +10,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { z } from 'zod';
 import * as schema from './schema.ts';
-import { hasLocalBranch, hasSameGitIdentity, inspectRepositoryPath, repositoryIdentity, suggestUniqueProjectId } from './project-management.ts';
+import { findProjectRootConflict, hasLocalBranch, hasSameGitIdentity, inspectRepositoryPath, repositoryIdentity, suggestUniqueProjectId } from './project-management.ts';
 
 export const MAX_SUMMARY_LENGTH = 2_000;
 export const MAX_DETAILS_LENGTH = 20_000;
@@ -443,12 +443,18 @@ export class MemoriesStore {
     if (!row) throw new Error(`Unknown project: ${input.projectId}`);
     if (row.archived_at !== null) throw new Error(`Project ${input.projectId} is archived; restore it before changing settings.`);
     const currentRoot = row.git_root === null ? null : String(row.git_root);
+    if (currentRoot && row.git_identity !== null) {
+      let currentIdentity: string;
+      try { currentIdentity = repositoryIdentity(currentRoot); }
+      catch { throw new Error('The registered repository identity cannot be verified at its current path. Settings changes are blocked.'); }
+      if (currentIdentity !== String(row.git_identity)) throw new Error('The repository identity at the registered path changed. Settings changes are blocked; do not replace its stored identity.');
+    }
     const proposedRoot = input.path === undefined ? currentRoot : inspectRepositoryPath(input.path).gitRoot;
     const rootChanged = proposedRoot !== currentRoot;
     if (rootChanged) {
       if (!currentRoot || !hasSameGitIdentity(currentRoot, proposedRoot!)) throw new Error('The proposed repository does not have the same verifiable Git identity. Keep the existing root or create a separate project.');
-      const conflict = this.#db.prepare('SELECT id FROM projects WHERE id<>? AND git_root=?').get(input.projectId, proposedRoot) as SqlRow | undefined;
-      if (conflict) throw new Error(`The proposed repository root is already registered as ${String(conflict.id)}.`);
+      const conflict = findProjectRootConflict(this.#db, input.projectId, proposedRoot!);
+      if (conflict) throw new Error(`The proposed repository identity is already registered as ${conflict}.`);
     }
     const queuedExtraction = Number((this.#db.prepare(`SELECT count(*) AS n FROM extraction_jobs WHERE project_id=? AND status IN ('queued','running')`).get(input.projectId) as SqlRow).n);
     const queuedRefresh = Number((this.#db.prepare(`SELECT count(*) AS n FROM refresh_jobs WHERE project_id=? AND status IN ('queued','running')`).get(input.projectId) as SqlRow).n);
@@ -456,9 +462,10 @@ export class MemoriesStore {
     const currentBranch = (this.#db.prepare('SELECT branch FROM knowledge_projects WHERE project_id=?').get(input.projectId) as SqlRow | undefined)?.branch;
     const branch = input.branch ?? (rootChanged && currentBranch ? String(currentBranch) : undefined);
     if (branch && !hasLocalBranch(proposedRoot ?? '', branch)) throw new Error(`Local branch ${branch} does not exist in the proposed repository.`);
-    const nextIdentity = proposedRoot ? repositoryIdentity(proposedRoot) : null;
+    const liveProposedIdentity = proposedRoot ? repositoryIdentity(proposedRoot) : null;
     if (input.expectedRevision && input.expectedRevision !== this.#projectRevision(input.projectId)) throw new Error('Project settings changed after preview. Reload settings and review the updated values.');
-    if (input.expectedIdentity && nextIdentity !== input.expectedIdentity) throw new Error('The proposed repository changed after preview. Inspect it again before saving settings.');
+    if (input.expectedIdentity && liveProposedIdentity !== input.expectedIdentity) throw new Error('The proposed repository changed after preview. Inspect it again before saving settings.');
+    const nextIdentity = row.git_identity === null ? null : liveProposedIdentity;
     return this.#db.transaction(() => {
       this.#db.prepare('UPDATE projects SET name=?,git_root=?,git_identity=?,lifecycle_version=lifecycle_version+? WHERE id=?').run(input.name ?? String(row.name), proposedRoot, nextIdentity, rootChanged ? 1 : 0, input.projectId);
       if (rootChanged) {
@@ -477,12 +484,18 @@ export class MemoriesStore {
     if (!row) throw new Error(`Unknown project: ${input.projectId}`);
     if (row.archived_at !== null) throw new Error(`Project ${input.projectId} is archived; restore it before changing settings.`);
     const currentRoot = row.git_root === null ? null : String(row.git_root);
+    if (currentRoot && row.git_identity !== null) {
+      let currentIdentity: string;
+      try { currentIdentity = repositoryIdentity(currentRoot); }
+      catch { throw new Error('The registered repository identity cannot be verified at its current path. Settings changes are blocked.'); }
+      if (currentIdentity !== String(row.git_identity)) throw new Error('The repository identity at the registered path changed. Settings changes are blocked; do not replace its stored identity.');
+    }
     const proposedRoot = input.path === undefined ? currentRoot : inspectRepositoryPath(input.path).gitRoot;
     const rootChanged = proposedRoot !== currentRoot;
     if (rootChanged) {
       if (!currentRoot || !hasSameGitIdentity(currentRoot, proposedRoot!)) throw new Error('The proposed repository does not have the same verifiable Git identity. Keep the existing root or create a separate project.');
-      const conflict = this.#db.prepare('SELECT id FROM projects WHERE id<>? AND git_root=?').get(input.projectId, proposedRoot) as SqlRow | undefined;
-      if (conflict) throw new Error(`The proposed repository root is already registered as ${String(conflict.id)}.`);
+      const conflict = findProjectRootConflict(this.#db, input.projectId, proposedRoot!);
+      if (conflict) throw new Error(`The proposed repository identity is already registered as ${conflict}.`);
     }
     const branch = input.branch ?? (rootChanged ? (this.#db.prepare('SELECT branch FROM knowledge_projects WHERE project_id=?').get(input.projectId) as SqlRow | undefined)?.branch : undefined);
     if (branch && !hasLocalBranch(proposedRoot ?? '', String(branch))) throw new Error(`Local branch ${String(branch)} does not exist in the proposed repository.`);
@@ -491,6 +504,7 @@ export class MemoriesStore {
       Number((this.#db.prepare(`SELECT count(*) AS n FROM refresh_jobs WHERE project_id=? AND status IN ('queued','running')`).get(input.projectId) as SqlRow).n);
     const sessions = Number((this.#db.prepare('SELECT count(*) AS n FROM session_associations WHERE project_id=?').get(input.projectId) as SqlRow).n);
     return { projectId: input.projectId, gitRoot: proposedRoot, branch: branch ? String(branch) : null, rootChanged, identity,
+      identityStatus: row.git_identity === null && proposedRoot ? 'legacy-unverified' as const : 'verified' as const,
       expectedRevision: this.#projectRevision(input.projectId),
       activeJobs, sessionAssociations: rootChanged ? sessions : 0, providerSourceConsentWillBeRevoked: rootChanged };
   }
@@ -870,14 +884,20 @@ export class MemoriesStore {
       if (existing.archived_at !== null) throw new Error(`Project ID ${input.id} is archived; restore it before reusing this registration.`);
       let sameRoot = existing.git_root === gitRoot;
       if (!sameRoot && existing.git_root && gitRoot) {
-        try { sameRoot = inspectRepositoryPath(String(existing.git_root)).gitRoot === gitRoot; } catch { sameRoot = false; }
+        try {
+          const existingRoot = inspectRepositoryPath(String(existing.git_root)).gitRoot;
+          sameRoot = existingRoot === gitRoot || hasSameGitIdentity(existingRoot, gitRoot);
+        } catch { sameRoot = false; }
       }
       if (existing.name !== input.name || !sameRoot) throw new Error(`Project ID ${input.id} already exists with different registration data`);
       return this.#projectFromRow(existing);
     }
     const roots = gitRoot ? this.#db.prepare('SELECT id,git_root FROM projects WHERE git_root IS NOT NULL').all() as SqlRow[] : [];
     const rootMatch = roots.find((row) => {
-      try { return inspectRepositoryPath(String(row.git_root)).gitRoot === gitRoot; }
+      try {
+        const existingRoot = inspectRepositoryPath(String(row.git_root)).gitRoot;
+        return existingRoot === gitRoot || hasSameGitIdentity(existingRoot, gitRoot!);
+      }
       catch { return row.git_root === gitRoot; }
     });
     if (rootMatch) throw new Error(`Git root is already associated with project ID ${String(rootMatch.id)}; use that project ID to reuse it`);
@@ -923,9 +943,6 @@ export class MemoriesStore {
     const update = this.#db.transaction(() => {
       const project = this.#db.prepare('SELECT archived_at,lifecycle_version FROM projects WHERE id=?').get(input.projectId) as SqlRow | undefined;
       if (!project || project.archived_at !== null) throw new Error('Project is archived or unavailable; restore it before saving.');
-      if (input.sessionId && (Number(project.lifecycle_version) > 0 || input.lifecycleVersion !== undefined) && input.lifecycleVersion !== Number(project.lifecycle_version)) {
-        throw new Error('Capture work was staged before a project lifecycle change and is stale. Refresh the task briefing and retry.');
-      }
       const prior = this.#db.prepare('SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? AND dedupe_key = ?')
         .get(input.projectId, input.taskId, input.dedupeKey) as SqlRow | undefined;
       // Idempotent retry returns the original record, even if the session has since switched tasks.
@@ -934,6 +951,9 @@ export class MemoriesStore {
           throw new Error('Checkpoint dedupe key is already in use with different session attribution');
         }
         return this.#checkpointFromRow(prior);
+      }
+      if (input.sessionId && (Number(project.lifecycle_version) > 0 || input.lifecycleVersion !== undefined) && input.lifecycleVersion !== Number(project.lifecycle_version)) {
+        throw new Error('Capture work was staged before a project lifecycle change and is stale. Refresh the task briefing and retry.');
       }
       const active = this.#db.prepare(`SELECT project_id, task_id, session_agent, workspace FROM session_associations
         WHERE session_id = ?`).get(input.sessionId) as SqlRow | undefined;

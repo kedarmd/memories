@@ -35,7 +35,10 @@ export function repositoryIdentity(root: string): string {
 export function suggestUniqueProjectId(db: Database.Database, path: string): { suggestedId: string; conflictProjectId: string | null } {
   const existing = db.prepare('SELECT id,git_root FROM projects WHERE git_root IS NOT NULL').all() as Array<{ id: string; git_root: string }>;
   const conflict = existing.find((item) => {
-    try { return inspectRepositoryPath(item.git_root).gitRoot === path; }
+    try {
+      const existingRoot = inspectRepositoryPath(item.git_root).gitRoot;
+      return existingRoot === path || hasSameGitIdentity(existingRoot, path);
+    }
     catch { try { return realpathSync(resolve(item.git_root)) === path; } catch { return false; } }
   });
   if (conflict) return { suggestedId: conflict.id, conflictProjectId: conflict.id };
@@ -43,6 +46,20 @@ export function suggestUniqueProjectId(db: Database.Database, path: string): { s
   let candidate = base;
   for (let suffix = 2; db.prepare('SELECT 1 FROM projects WHERE id=?').get(candidate); suffix += 1) candidate = `${base}-${suffix}`;
   return { suggestedId: candidate, conflictProjectId: null };
+}
+
+export function findProjectRootConflict(db: Database.Database, projectId: string, proposedRoot: string): string | null {
+  const existing = db.prepare('SELECT id,git_root FROM projects WHERE id<>? AND git_root IS NOT NULL').all(projectId) as Array<{ id: string; git_root: string }>;
+  const conflict = existing.find((item) => {
+    try {
+      const existingRoot = inspectRepositoryPath(item.git_root).gitRoot;
+      return existingRoot === proposedRoot || hasSameGitIdentity(existingRoot, proposedRoot);
+    } catch {
+      try { return realpathSync(resolve(item.git_root)) === proposedRoot; }
+      catch { return false; }
+    }
+  });
+  return conflict?.id ?? null;
 }
 
 export function hasLocalBranch(root: string, branch: string): boolean {

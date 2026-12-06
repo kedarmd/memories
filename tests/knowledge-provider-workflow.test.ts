@@ -110,7 +110,7 @@ writeFileSync(output,JSON.stringify(proposal));
   git('add', '.env', 'billing.ts', 'architecture.ts');
   git('commit', '-m', 'Initial billing evidence');
   const otherRepo = join(temp, 'other-repo');
-  execFileSync('git', ['worktree', 'add', '-b', 'other-project', otherRepo, 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', repo, otherRepo], { stdio: 'ignore' });
   const first = git('rev-parse', 'HEAD');
   const blob = git('rev-parse', 'HEAD:billing.ts');
   writeFileSync(join(repo, 'billing.ts'), 'export const fixtureDirtyBilling = true;\n');

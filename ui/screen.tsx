@@ -247,6 +247,7 @@ export function App() {
     setReviewRationales({}); setReviewerName('');
     setEditingSettings(false); setSettingsPreview(null); settingsPreviewVersion.current += 1;
     setAddingProject(false); setRepositoryPreview(null); repositoryPreviewVersion.current += 1;
+    setInitialRefresh(false);
     setError(''); setProjectNotice(''); setLoading(false);
   }, []);
 
@@ -262,33 +263,31 @@ export function App() {
       setNewProjectId(preview.suggestedId);
       setNewProjectName(preview.name);
       setNewProjectBranch(preview.suggestedBranch ?? '');
-    } catch (cause) { if (generation === repositoryPreviewVersion.current) setError(cause instanceof Error ? cause.message : 'Could not inspect that repository.'); }
-    finally { if (generation === repositoryPreviewVersion.current) setLoading(false); }
+    } catch (cause) { if (generation === repositoryPreviewVersion.current && addingProject) setError(cause instanceof Error ? cause.message : 'Could not inspect that repository.'); }
+    finally { if (generation === repositoryPreviewVersion.current && addingProject) setLoading(false); }
   };
 
   const submitNewProject = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!repositoryPreview || repositoryPreview.conflictProjectId) return;
     const confirmedPreview = repositoryPreview;
-    const selectionAtStart = selectionVersion.current;
     const previewGeneration = repositoryPreviewVersion.current;
+    const isCurrent = requestGate.current.begin('project-register');
     setLoading(true); setError(''); setProjectNotice('');
     try {
       const result = await apiPost<{ project: { id: string }; branch: string | null; branchError: string | null; refresh: unknown; refreshError: string | null }>(`/projects/register`, {
         path: confirmedPreview.gitRoot, expectedGitRoot: confirmedPreview.gitRoot, expectedIdentity: confirmedPreview.identity,
         id: newProjectId.trim(), name: newProjectName.trim(), branch: newProjectBranch.trim() || null, initialRefresh,
       });
-      if (previewGeneration !== repositoryPreviewVersion.current) return;
+      if (!isCurrent() || previewGeneration !== repositoryPreviewVersion.current) return;
       const notice = result.branchError ? `Project added, but its primary branch was not configured: ${result.branchError}` : result.refreshError ? `Project added. The optional local refresh could not be queued: ${result.refreshError}` : result.refresh ? 'Project added and its optional local refresh was queued.' : 'Project added.';
-      if (selectionAtStart === selectionVersion.current) {
-        setShowArchivedProjects(false);
-        resetProjectScope(result.project.id);
-        setProjectNotice(notice);
-      } else setProjectNotice(`${notice} The newer project selection was kept.`);
+      setShowArchivedProjects(false);
+      resetProjectScope(result.project.id);
+      setProjectNotice(notice);
       setProjects((current) => current.filter((item) => item.id !== result.project.id));
       setAddingProject(false); setRepositoryPreview(null); setRepositoryPath(''); setInitialRefresh(false);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not add this project.'); }
-    finally { setLoading(false); }
+    } catch (cause) { if (isCurrent() && previewGeneration === repositoryPreviewVersion.current) setError(cause instanceof Error ? cause.message : 'Could not add this project.'); }
+    finally { if (isCurrent() && previewGeneration === repositoryPreviewVersion.current) setLoading(false); }
   };
 
   const previewSettings = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -700,7 +699,7 @@ export function App() {
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Sparkles size={16}/></div><div><div className="brand-name">Memories</div><div className="brand-tagline">Project knowledge, kept close</div></div></div>
-      <div><div className="project-label">Projects <button className="load-more-link" type="button" onClick={() => { resetProjectScope(''); setShowArchivedProjects((value) => !value); }}>{showArchivedProjects ? 'Active projects' : 'Archived'}</button></div><div className="project-list" role="list" aria-label={showArchivedProjects ? 'Archived projects' : 'Registered projects'}>{projects.map((item) => <button className="project-button" key={item.id} aria-current={item.id === projectId} type="button" onClick={() => chooseProject(item.id)} title={projectSubtitle(item)}><span className="project-dot"/><span>{item.name}{item.archivedAt ? ' · archived' : ''}</span></button>)}{projectPage?.hasMore && <button className="load-more-link" type="button" onClick={() => void loadMoreProjects()}>More projects · {projects.length} of {projectPage.total}</button>}</div><button className="load-more-link" type="button" disabled={loading} onClick={() => { setAddingProject((value) => !value); setRepositoryPreview(null); repositoryPreviewVersion.current += 1; setProjectNotice(''); }}>{addingProject ? 'Close add project' : 'Add project'}</button></div>
+      <div><div className="project-label">Projects <button className="load-more-link" type="button" onClick={() => { resetProjectScope(''); setShowArchivedProjects((value) => !value); }}>{showArchivedProjects ? 'Active projects' : 'Archived'}</button></div><div className="project-list" role="list" aria-label={showArchivedProjects ? 'Archived projects' : 'Registered projects'}>{projects.map((item) => <button className="project-button" key={item.id} aria-current={item.id === projectId} type="button" onClick={() => chooseProject(item.id)} title={projectSubtitle(item)}><span className="project-dot"/><span>{item.name}{item.archivedAt ? ' · archived' : ''}</span></button>)}{projectPage?.hasMore && <button className="load-more-link" type="button" onClick={() => void loadMoreProjects()}>More projects · {projects.length} of {projectPage.total}</button>}</div><button className="load-more-link" type="button" disabled={loading} onClick={() => { setAddingProject((value) => !value); setRepositoryPreview(null); setRepositoryPath(''); setInitialRefresh(false); repositoryPreviewVersion.current += 1; setProjectNotice(''); }}>{addingProject ? 'Close add project' : 'Add project'}</button></div>
       {project && <nav aria-label="Project navigation" className="nav-list">{navigation.map(({ id, label, icon: Icon }) => <button className="nav-button" key={id} aria-current={view === id ? 'page' : undefined} type="button" onClick={() => setView(id)}><Icon size={14}/>{label}</button>)}</nav>}
       <div className="sidebar-spacer"/>
       <div className="local-note"><strong><LockKeyhole size={12} className="icon-align"/>Local to this machine</strong>Saved project knowledge and task history are read here. Search makes no model call.</div>
@@ -719,14 +718,15 @@ export function App() {
             <button className="button" type="submit" disabled={loading || !settingsName.trim()}>Validate changes</button>
           </form> : <>
             <div className="callout"><HardDrive size={14}/><span>Validated repository root: <code>{settingsPreview.gitRoot ?? 'Not configured'}</code>{settingsPreview.branch ? ` · branch ${settingsPreview.branch}` : ' · no primary branch configured'}</span></div>
+            {settingsPreview.identityStatus === 'legacy-unverified' && <div className="callout"><AlertCircle size={14}/><span>This legacy project has no recorded historic Git identity. The current and proposed repository identity is pinned for this confirmation, but this does not verify which repository was originally registered.</span></div>}
             {settingsPreview.activeJobs > 0 ? <div className="error-banner" role="alert">{settingsPreview.activeJobs} queued or running job(s) must finish or fail before settings can change.</div> : <>
               {settingsPreview.rootChanged && <div className="callout"><AlertCircle size={14}/><span>After confirmation, {settingsPreview.sessionAssociations} session association(s) will be invalidated and repository-source consent will be revoked. Checkpoints, history and project ID remain attached.</span></div>}
               <div className="review-actions"><button className="button" type="button" disabled={loading} onClick={() => void saveSettings()}>Confirm settings</button><button className="button secondary" type="button" onClick={() => setSettingsPreview(null)}>Edit settings</button></div>
             </>}
           </>}
         </section>}
-        {addingProject && <section className="panel panel-pad project-form-panel"><div className="panel-header"><div className="panel-title"><FolderKanban size={16}/><h2>Add project</h2></div><button className="button secondary" type="button" disabled={loading} onClick={() => { repositoryPreviewVersion.current += 1; setAddingProject(false); setRepositoryPreview(null); setLoading(false); }}>Cancel</button></div>
-          {!repositoryPreview ? <form className="chat-form" onSubmit={(event) => void previewRepository(event)}><label className="chat-label" htmlFor="repository-path">Local repository directory</label><input id="repository-path" className="chat-input" value={repositoryPath} disabled={loading} onChange={(event) => { repositoryPreviewVersion.current += 1; setRepositoryPath(event.target.value); setRepositoryPreview(null); }} placeholder="/path/to/repository (nested paths are supported)" required/><p className="small-meta">Memories checks the Git root only. It does not scan files, fetch remotes, or call a model.</p><button className="button" type="submit" disabled={!repositoryPath.trim() || loading}>Check repository</button></form> : <>
+        {addingProject && <section className="panel panel-pad project-form-panel"><div className="panel-header"><div className="panel-title"><FolderKanban size={16}/><h2>Add project</h2></div><button className="button secondary" type="button" disabled={loading} onClick={() => { repositoryPreviewVersion.current += 1; setAddingProject(false); setRepositoryPreview(null); setRepositoryPath(''); setInitialRefresh(false); setLoading(false); }}>Cancel</button></div>
+          {!repositoryPreview ? <form className="chat-form" onSubmit={(event) => void previewRepository(event)}><label className="chat-label" htmlFor="repository-path">Local repository directory</label><input id="repository-path" className="chat-input" value={repositoryPath} disabled={loading} onChange={(event) => { repositoryPreviewVersion.current += 1; setRepositoryPath(event.target.value); setRepositoryPreview(null); setInitialRefresh(false); }} placeholder="/path/to/repository (nested paths are supported)" required/><p className="small-meta">Memories checks the Git root only. It does not scan files, fetch remotes, or call a model.</p><button className="button" type="submit" disabled={!repositoryPath.trim() || loading}>Check repository</button></form> : <>
             <div className="callout"><HardDrive size={14}/><span>Resolved repository root: <code>{repositoryPreview.gitRoot}</code></span></div>
             {repositoryPreview.conflictProjectId ? <div className="error-banner" role="alert">This repository is already registered as <strong>{repositoryPreview.conflictProjectId}</strong>. Select that project from the list.</div> : <form className="chat-form" onSubmit={(event) => void submitNewProject(event)}>
               <label className="chat-label" htmlFor="new-project-id">Project ID</label><input id="new-project-id" className="chat-input" value={newProjectId} onChange={(event) => setNewProjectId(event.target.value)} maxLength={120} required/>
@@ -734,7 +734,7 @@ export function App() {
               <label className="chat-label" htmlFor="new-project-branch">Local primary branch (optional)</label><input id="new-project-branch" className="chat-input" value={newProjectBranch} onChange={(event) => setNewProjectBranch(event.target.value)} maxLength={240} placeholder="No unambiguous suggestion"/>
               {repositoryPreview.suggestedBranch ? <p className="small-meta">Suggested from the local origin/HEAD symbolic ref. Confirm this is the intended primary branch.</p> : <p className="small-meta">No unambiguous local origin/HEAD was found. Leave blank to add the project without configuring a branch.</p>}
               <label className="consent-check"><input type="checkbox" checked={initialRefresh} onChange={(event) => setInitialRefresh(event.target.checked)} disabled={!newProjectBranch.trim()}/><span>After adding, optionally queue one local-only refresh. It reads committed Git evidence and makes no model call.</span></label>
-              <div className="review-actions"><button className="button" type="submit" disabled={loading}>Confirm and add project</button><button className="button secondary" type="button" disabled={loading} onClick={() => { repositoryPreviewVersion.current += 1; setRepositoryPreview(null); }}>Change directory</button></div>
+              <div className="review-actions"><button className="button" type="submit" disabled={loading}>Confirm and add project</button><button className="button secondary" type="button" disabled={loading} onClick={() => { repositoryPreviewVersion.current += 1; setRepositoryPreview(null); setRepositoryPath(''); setInitialRefresh(false); }}>Change directory</button></div>
             </form>}
           </>}
         </section>}
@@ -746,4 +746,4 @@ export function App() {
 }
 
 type ProjectPreview = { gitRoot: string; identity: string; name: string; suggestedId: string; suggestedBranch: string | null; conflictProjectId: string | null };
-type ProjectUpdatePreview = { projectId: string; gitRoot: string | null; branch: string | null; rootChanged: boolean; identity: string | null; expectedRevision: string; activeJobs: number; sessionAssociations: number; providerSourceConsentWillBeRevoked: boolean };
+type ProjectUpdatePreview = { projectId: string; gitRoot: string | null; branch: string | null; rootChanged: boolean; identity: string | null; identityStatus: 'verified' | 'legacy-unverified'; expectedRevision: string; activeJobs: number; sessionAssociations: number; providerSourceConsentWillBeRevoked: boolean };

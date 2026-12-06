@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, projectUpdateInput, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
 import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
+import { deliverCaptureDraft, discardCaptureDraft, stageCaptureDraft } from './capture-drafts.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -44,6 +45,9 @@ const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-update'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-stage'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-discard'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-deliver'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-briefing'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('executor-configure'), input: z.unknown() }).strict(),
@@ -116,14 +120,25 @@ function classify(error: unknown): { code: string; message: string } {
 
 async function withInvocationGate<T>(dataRoot: string, operation: () => T | Promise<T>): Promise<T> {
   const gate = new Database(join(dataRoot, '.memories-invocation-gate.sqlite'));
-  gate.pragma('busy_timeout = 10000');
+  gate.pragma('busy_timeout = 0');
+  let locked = false;
   try {
-    gate.exec('BEGIN IMMEDIATE');
+    const deadline = Date.now() + 10_000;
+    while (!locked) {
+      try { gate.exec('BEGIN IMMEDIATE'); locked = true; }
+      catch (error) {
+        const code = error instanceof Error && 'code' in error ? error.code : undefined;
+        if (code !== 'SQLITE_BUSY' && code !== 'SQLITE_LOCKED') throw error;
+        if (Date.now() >= deadline) throw new Error('Another core operation did not finish in time; retry the request.');
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+      }
+    }
     const result = await operation();
     gate.exec('COMMIT');
+    locked = false;
     return result;
   } catch (error) {
-    try { gate.exec('ROLLBACK'); } catch { /* Gate close releases an interrupted transaction. */ }
+    try { if (locked) gate.exec('ROLLBACK'); } catch { /* Gate close releases an interrupted transaction. */ }
     throw error;
   } finally { gate.close(); }
 }
@@ -488,6 +503,9 @@ async function runCore(root: string): Promise<void> {
             case 'session-associate': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.associateSession(request.input as AssociateSession); });
             case 'checkpoint-save': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.saveCheckpoint(request.input as SaveCheckpoint); });
             case 'checkpoint-update': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.updateCheckpoint(request.input as UpdateCheckpoint); });
+            case 'capture-stage': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return stageCaptureDraft(endpoint.root, store, request.input); });
+            case 'capture-discard': return withInvocationGate(endpoint.root, () => discardCaptureDraft(endpoint.root, request.input));
+            case 'capture-deliver': return withInvocationGate(endpoint.root, () => deliverCaptureDraft(endpoint.root, store, request.input));
             case 'task-load': return store.loadTask(request.input as LoadTask);
             case 'task-briefing': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.loadTaskBriefing(request.input as LoadTaskBriefing); });
             case 'executor-configure': {

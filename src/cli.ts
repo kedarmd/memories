@@ -28,7 +28,7 @@ Commands:
   task-create        Create or reuse a task by project and objective
   session-associate  Explicitly associate or switch a session to one task
   checkpoint-save    Save an attributed checkpoint (after lifecycle changes include a fresh task-briefing lifecycleVersion)
-  checkpoint-update  Save only through the matching active session association
+  checkpoint-update  Save through the matching active association (after lifecycle changes include task-briefing lifecycleVersion)
   task-load          Load a bounded packet for an explicit project and task
   task-briefing      Load a compact source-attributed task briefing
   executor-configure Explicitly authorize the global Codex provider/model and data categories
