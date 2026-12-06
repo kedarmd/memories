@@ -32,6 +32,16 @@ memories install all --apply
 
 The first command previews the changes; review them before applying. Replace `all` with `codex` or `opencode` to install just one integration. This installs the MCP configuration and Memories skills. Restart the configured agents. Both use the same private database (default: `~/.local/share/memories`).
 
+### Register and manage projects
+
+Run `memories register-project` from a repository in a terminal to resolve nested paths to the canonical Git root, edit the suggested ID and display name, and confirm before saving. JSON automation remains supported with `memories register-project --input project.json` or piped JSON. The browser's **Add project** action performs the same local Git-root check and can optionally queue a local-only first refresh.
+
+```sh
+printf '%s\n' '{"id":"memories","name":"Memories","gitRoot":"/absolute/path/to/memories"}' | memories register-project
+```
+
+List and manage existing projects with `memories projects`, `memories projects --archived`, `memories project-update --input settings.json`, `memories project-archive --input scope.json --confirm`, and `memories project-restore --input scope.json`. For legacy archived repositories without recorded identity evidence, inspect `memories project-restore-preview --input scope.json` and pass its current `identity` as `expectedIdentity` to the restore input; the output labels the historic identity as unverified. Archiving retains project data and invalidates active session associations. Settings changes cannot rebind a project to a different Git identity; changing the root clears session associations and repository-source consent after queued work has drained.
+
 ### 3. Start a task
 
 Open Codex or OpenCode in the project you want to work on and enter this prompt **in the agent**, not your terminal:

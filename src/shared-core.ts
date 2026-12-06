@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
-import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
+import { ensurePrivateDataRoot, linuxProcessGroupMembers, linuxProcessIdentity, MemoriesStore, projectUpdateInput, type AssociateSession, type CreateTask, type LoadTask, type LoadTaskBriefing, type RegisterProject, type SaveCheckpoint, type UpdateCheckpoint, redactExtractionText } from './storage.ts';
 import type { RefreshRunner } from './knowledge-store.ts';
 import { runExecutorRunner, runMemoryChatRunner } from './executor.ts';
+import { deliverCaptureDraft, discardCaptureDraft, stageCaptureDraft } from './capture-drafts.ts';
 
 export const MAX_REQUEST_BYTES = 128_000;
 export const MAX_RESPONSE_BYTES = 4_000_000;
@@ -32,10 +33,21 @@ const idSchema = z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9
 const RequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('identity') }).strict(),
   z.object({ op: z.literal('register-project'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-list'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-preview'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-register'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-update-preview'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-update'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-archive'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-restore'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('project-restore-preview'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-create'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('session-associate'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-save'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('checkpoint-update'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-stage'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-discard'), input: z.unknown() }).strict(),
+  z.object({ op: z.literal('capture-deliver'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-load'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('task-briefing'), input: z.unknown() }).strict(),
   z.object({ op: z.literal('executor-configure'), input: z.unknown() }).strict(),
@@ -106,16 +118,27 @@ function classify(error: unknown): { code: string; message: string } {
   return { code, message };
 }
 
-function withInvocationGate<T>(dataRoot: string, operation: () => T): T {
+async function withInvocationGate<T>(dataRoot: string, operation: () => T | Promise<T>): Promise<T> {
   const gate = new Database(join(dataRoot, '.memories-invocation-gate.sqlite'));
-  gate.pragma('busy_timeout = 10000');
+  gate.pragma('busy_timeout = 0');
+  let locked = false;
   try {
-    gate.exec('BEGIN IMMEDIATE');
-    const result = operation();
+    const deadline = Date.now() + 10_000;
+    while (!locked) {
+      try { gate.exec('BEGIN IMMEDIATE'); locked = true; }
+      catch (error) {
+        const code = error instanceof Error && 'code' in error ? error.code : undefined;
+        if (code !== 'SQLITE_BUSY' && code !== 'SQLITE_LOCKED') throw error;
+        if (Date.now() >= deadline) throw new Error('Another core operation did not finish in time; retry the request.');
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+      }
+    }
+    const result = await operation();
     gate.exec('COMMIT');
+    locked = false;
     return result;
   } catch (error) {
-    try { gate.exec('ROLLBACK'); } catch { /* Gate close releases an interrupted transaction. */ }
+    try { if (locked) gate.exec('ROLLBACK'); } catch { /* Gate close releases an interrupted transaction. */ }
     throw error;
   } finally { gate.close(); }
 }
@@ -450,15 +473,41 @@ async function runCore(root: string): Promise<void> {
       let revokeRefreshAll = false;
       const result = await Effect.runPromise(Effect.tryPromise({
         try: async () => {
+          const requireActiveProject = (raw: unknown): string => {
+            const { projectId } = z.object({ projectId: z.string().trim().min(1).max(120) }).parse(raw);
+            if (store.projectArchived(projectId)) throw new Error(`Project ${projectId} is archived; restore it before writing or starting work.`);
+            return projectId;
+          };
           switch (request.op) {
             case 'identity': return { protocolVersion: IPC_PROTOCOL_VERSION, coreId: instanceId, pid: process.pid, dataRoot: endpoint.root };
-            case 'register-project': return store.registerProject(request.input as RegisterProject);
-            case 'task-create': return store.createTask(request.input as CreateTask);
-            case 'session-associate': return store.associateSession(request.input as AssociateSession);
-            case 'checkpoint-save': return store.saveCheckpoint(request.input as SaveCheckpoint);
-            case 'checkpoint-update': return store.updateCheckpoint(request.input as UpdateCheckpoint);
+            case 'register-project': return withInvocationGate(endpoint.root, () => store.registerProject(request.input as RegisterProject));
+            case 'project-list': return store.listProjects(request.input);
+            case 'project-preview': return store.previewBrowserProject(request.input);
+            case 'project-register': return withInvocationGate(endpoint.root, async () => store.registerBrowserProject(request.input, () => closing || cancelled.has(id)));
+            case 'project-update-preview': return withInvocationGate(endpoint.root, () => store.previewProjectUpdate(request.input));
+            case 'project-update': return withInvocationGate(endpoint.root, () => {
+              if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before changing project settings.');
+              const update = projectUpdateInput.parse(request.input);
+              const plan = store.previewProjectUpdate({ projectId: update.projectId, ...(update.path ? { path: update.path } : {}), ...(update.branch ? { branch: update.branch } : {}) });
+              if (plan.rootChanged && inflight > 1) throw new Error('Other core requests are still in flight. Wait for them to finish before changing the project root.');
+              return store.updateProject(request.input);
+            });
+            case 'project-archive': return withInvocationGate(endpoint.root, () => {
+              if (workerActive) throw new Error('The shared worker is active. Wait for it to finish before archiving a project.');
+              if (inflight > 1) throw new Error('Other core requests are still in flight. Wait for them to finish before archiving the project.');
+              return store.archiveProject(request.input);
+            });
+            case 'project-restore': return withInvocationGate(endpoint.root, () => store.restoreProject(request.input));
+            case 'project-restore-preview': return withInvocationGate(endpoint.root, () => store.previewProjectRestore(request.input));
+            case 'task-create': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.createTask(request.input as CreateTask); });
+            case 'session-associate': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.associateSession(request.input as AssociateSession); });
+            case 'checkpoint-save': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.saveCheckpoint(request.input as SaveCheckpoint); });
+            case 'checkpoint-update': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.updateCheckpoint(request.input as UpdateCheckpoint); });
+            case 'capture-stage': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return stageCaptureDraft(endpoint.root, store, request.input); });
+            case 'capture-discard': return withInvocationGate(endpoint.root, () => discardCaptureDraft(endpoint.root, request.input));
+            case 'capture-deliver': return withInvocationGate(endpoint.root, () => deliverCaptureDraft(endpoint.root, store, request.input));
             case 'task-load': return store.loadTask(request.input as LoadTask);
-            case 'task-briefing': return store.loadTaskBriefing(request.input as LoadTaskBriefing);
+            case 'task-briefing': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.loadTaskBriefing(request.input as LoadTaskBriefing); });
             case 'executor-configure': {
               return withInvocationGate(endpoint.root, () => {
                 const priorSelection = store.executorSelection();
@@ -486,46 +535,49 @@ async function runCore(root: string): Promise<void> {
             }
             case 'extraction-enqueue': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.enqueueExtraction(request.input);
+              return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.enqueueExtraction(request.input); });
             }
             case 'extraction-inspect': return store.inspectExtraction(request.input);
             case 'extraction-retry': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.retryExtraction(request.input);
+              return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.retryExtraction(request.input); });
             }
-            case 'extraction-delete': return store.deleteExtractionArtifacts(request.input);
+            case 'extraction-delete': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.deleteExtractionArtifacts(request.input); });
             case 'refresh-provider-configure': return withInvocationGate(endpoint.root, () => {
+              requireActiveProject(request.input);
               const configured = store.knowledge.configureProvider(request.input, store.executorSelection());
               if (configured.changed) revokeRefreshProjectId = configured.projectId;
               return configured;
             });
             case 'refresh-provider-disable': return withInvocationGate(endpoint.root, () => {
+              requireActiveProject(request.input);
               const disabled = store.knowledge.disableProvider(request.input);
               revokeRefreshProjectId = disabled.projectId;
               return disabled;
             });
-            case 'refresh-configure': return withInvocationGate(endpoint.root, () => store.knowledge.configure(request.input));
+            case 'refresh-configure': return withInvocationGate(endpoint.root, () => { requireActiveProject(request.input); return store.knowledge.configure(request.input); });
             case 'refresh-enqueue': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id));
+              return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.enqueue(request.input, () => closing || cancelled.has(id)); });
             }
             case 'refresh-inspect': return store.knowledge.inspectJob(request.input);
             case 'refresh-retry': {
               if (workerUnsafe) throw new Error('Executor cleanup is uncertain; queue execution remains fail-closed');
-              return store.knowledge.retry(request.input, () => closing || cancelled.has(id));
+              return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.retry(request.input, () => closing || cancelled.has(id)); });
             }
             case 'knowledge-inspect': return store.knowledge.inspect(request.input);
             case 'knowledge-search': return store.knowledge.search(request.input);
-            case 'knowledge-review': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'knowledge-review': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.resolve(request.input, () => closing || cancelled.has(id)); });
             case 'browser-projects': return store.listProjects(request.input);
             case 'browser-project': return store.getProject(request.input);
             case 'browser-tasks': return store.listTasks(request.input);
             case 'browser-task': return store.loadTask(request.input);
             case 'browser-knowledge': return store.knowledge.inspectStored(request.input);
             case 'browser-search': return store.knowledge.searchStored(request.input);
-            case 'browser-review-resolve': return store.knowledge.resolve(request.input, () => closing || cancelled.has(id));
+            case 'browser-review-resolve': return withInvocationGate(endpoint.root, async () => { requireActiveProject(request.input); return store.knowledge.resolve(request.input, () => closing || cancelled.has(id)); });
             case 'browser-chat': {
               const input = z.object({ projectId: z.string().min(1).max(120), query: z.string().trim().min(1).max(500), taskId: z.string().min(1).max(120).optional(), allowInference: z.boolean() }).strict().parse(request.input);
+              if (input.allowInference) requireActiveProject(input);
               // Bind consent to the globally approved model generation when
               // this request enters the core, before retrieval/preflight work.
               const approvedSelection = input.allowInference ? store.executorSelection() : null;
@@ -625,8 +677,15 @@ async function runCore(root: string): Promise<void> {
       }
       const delayKey = process.env.MEMORIES_TEST_RESPONSE_DELAY_KEY;
       const dedupeKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
-      const responseDelay = delayKey === undefined || dedupeKey === delayKey ? Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0') : 0;
-      if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
+      const delayOperation = process.env.MEMORIES_TEST_RESPONSE_DELAY_OP;
+      const responseDelay = (delayKey === undefined || dedupeKey === delayKey) && (delayOperation === undefined || delayOperation === request.op)
+        ? Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0') : 0;
+      if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) {
+        if (process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE) {
+          writeFileSync(process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE, request.op, { mode: 0o600 });
+        }
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
+      }
       writeLine(socket, { id, ok: true, result }, outboundBySocket, clients);
     } catch (error) {
       const parsed = classify(error);

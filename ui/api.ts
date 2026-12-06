@@ -26,7 +26,7 @@ export type ProjectKnowledgeSummary = {
   latestRefresh: RefreshActivity | null;
 };
 export type Project = {
-  id: string; name: string; gitRoot?: string; createdAt: string;
+  id: string; name: string; gitRoot?: string; createdAt: string; archivedAt?: string | null;
   knowledge: ProjectKnowledgeSummary;
 };
 export type ProjectDetail = Omit<Project, 'knowledge'> & { knowledge: Knowledge };

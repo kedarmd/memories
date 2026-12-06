@@ -27,9 +27,11 @@ Memories is a local-first, agent-agnostic knowledge layer for software developme
 
 ### 3.1 Register a project
 
-`memories init` registers a Git repository with a stable internal project ID. It does **not** silently edit `AGENTS.md`, install skills, or configure coding agents. CLI operations for configuring each integration and installing skills are explicit and idempotent. Existing files must not be overwritten without permission.
+`memories init` and interactive `memories register-project` register a Git repository with a stable internal project ID. Human CLI registration detects the canonical root, suggests editable identity values, and requires confirmation; JSON stdin and input-file contracts remain supported for automation and MCP. The local browser can add and manage projects through the same shared core. Registration does **not** silently edit `AGENTS.md`, install skills, or configure coding agents. CLI operations for configuring each integration and installing skills are explicit and idempotent. Existing files must not be overwritten without permission.
 
 Different worktrees/checkouts of a logical repository can map to one project while retaining separate workspace and commit provenance. Project isolation is enforced for all queries and jobs.
+
+Project archive is a reversible active-list state, not deletion. Archived history remains inspectable. New associations, checkpoints, project-scoped writes, refresh/extraction requests, review decisions, and inference are blocked until restore. Archiving waits for queued/running refresh or extraction work to drain, then clears active session associations; restore does not restart work or restore provider consent. A repository-root change must prove the same Git common-directory identity, wait for queued/running jobs, then invalidate active session associations and repository-source consent while preserving the stable project ID and history.
 
 ### 3.2 Create a development task
 

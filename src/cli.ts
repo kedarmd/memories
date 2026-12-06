@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { stdin, stdout, stderr } from 'node:process';
+import { basename } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createInterface } from 'node:readline/promises';
 import { Effect } from 'effect';
 import { readStructuredInput } from './cli-input.ts';
 import { defaultDataRoot } from './storage.ts';
@@ -17,10 +20,15 @@ Setup through bin/memories:
 
 Commands:
   register-project   Register or reuse a project
+  projects [--archived] List active or archived projects
+  project-update      Update a project name, verified repository root or primary branch (JSON input)
+  project-archive    Reversibly archive a project (JSON input)
+  project-restore-preview Inspect the current repository identity before a legacy restore (JSON input)
+  project-restore    Restore an archived project (JSON input)
   task-create        Create or reuse a task by project and objective
   session-associate  Explicitly associate or switch a session to one task
-  checkpoint-save    Save an attributed checkpoint (returns status: saved after commit)
-  checkpoint-update  Save only through the matching active session association
+  checkpoint-save    Save an attributed checkpoint (after lifecycle changes include a fresh task-briefing lifecycleVersion)
+  checkpoint-update  Save through the matching active association (after lifecycle changes include task-briefing lifecycleVersion)
   task-load          Load a bounded packet for an explicit project and task
   task-briefing      Load a compact source-attributed task briefing
   executor-configure Explicitly authorize the global Codex provider/model and data categories
@@ -46,20 +54,25 @@ Set MEMORIES_DATA_DIR (or XDG_DATA_HOME) to choose an isolated data root.
 Linux default: ~/.local/share/memories; the data directory is created with mode 0700.
 
 Examples:
+  memories register-project                 Interactively register the current Git repository
   memories register-project --input project.json
   cat checkpoint.json | memories checkpoint-save
   memories task-load --input scope.json --data-dir /tmp/memories-test
 `;
 
-type ParsedArgs = { command: string; inputFile?: string; dataDir?: string; port?: number };
+type ParsedArgs = { command: string; inputFile?: string; dataDir?: string; port?: number; archived?: boolean; confirm?: boolean };
 function parseArgs(args: string[]): ParsedArgs {
   const command = args[0] ?? 'help';
   let inputFile: string | undefined;
   let dataDir: string | undefined;
   let port: number | undefined;
+  let archived = false;
+  let confirm = false;
   for (let i = 1; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') return { command: 'help' };
+    if (arg === '--archived') { archived = true; continue; }
+    if (arg === '--confirm') { confirm = true; continue; }
     if (arg === '--input') {
       const value = args[++i];
       if (!value) throw new Error('--input requires a file path or -');
@@ -74,7 +87,49 @@ function parseArgs(args: string[]): ParsedArgs {
       port = value;
     } else throw new Error(`Unknown argument: ${arg}`);
   }
-  return { command, ...(inputFile === undefined ? {} : { inputFile }), ...(dataDir === undefined ? {} : { dataDir }), ...(port === undefined ? {} : { port }) };
+  return { command, ...(inputFile === undefined ? {} : { inputFile }), ...(dataDir === undefined ? {} : { dataDir }), ...(port === undefined ? {} : { port }), ...(archived ? { archived } : {}), ...(confirm ? { confirm } : {}) };
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+}
+
+async function interactiveRegistration(client: SharedCoreClient): Promise<unknown> {
+  let root: string;
+  try { root = git(process.cwd(), 'rev-parse', '--show-toplevel'); }
+  catch { throw new Error('The current directory is not inside a Git repository. Run this command from a repository, or use --input project.json.'); }
+  const idBase = (basename(root).toLowerCase().replace(/[^a-z0-9._:-]+/gu, '-').replace(/^[^a-z0-9]+/u, '') || 'project').slice(0, 100);
+  const used = new Set<string>();
+  let offset = 0;
+  while (true) {
+    const page = await client.call('project-list', { offset, limit: 100 }) as { items?: Array<{ id: string }>; hasMore?: boolean };
+    for (const item of page.items ?? []) used.add(item.id);
+    offset += page.items?.length ?? 0;
+    if (!page.hasMore || !page.items?.length) break;
+  }
+  offset = 0;
+  while (true) {
+    const page = await client.call('project-list', { offset, limit: 100, archived: true }) as { items?: Array<{ id: string }>; hasMore?: boolean };
+    for (const item of page.items ?? []) used.add(item.id);
+    offset += page.items?.length ?? 0;
+    if (!page.hasMore || !page.items?.length) break;
+  }
+  let id = idBase;
+  for (let suffix = 2; used.has(id); suffix += 1) id = `${idBase}-${suffix}`;
+  const name = (basename(root) || root).slice(0, 160);
+  const rl = createInterface({ input: stdin, output: stdout, terminal: true });
+  const controller = new AbortController();
+  const abort = () => { controller.abort(); rl.close(); };
+  rl.once('SIGINT', abort);
+  process.once('SIGINT', abort);
+  try {
+    const proposedId = (await rl.question(`Project ID [${id}]: `, { signal: controller.signal })).trim() || id;
+    const proposedName = (await rl.question(`Display name [${name}]: `, { signal: controller.signal })).trim() || name;
+    stdout.write(`\nCanonical Git repository root: ${root}\n`);
+    const answer = (await rl.question(`Register project "${proposedName}" as ${proposedId}? [y/N] `, { signal: controller.signal })).trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') return { cancelled: true };
+    return client.call('register-project', { id: proposedId, name: proposedName, gitRoot: root });
+  } finally { process.removeListener('SIGINT', abort); rl.removeListener('SIGINT', abort); rl.close(); }
 }
 
 async function run(): Promise<void> {
@@ -102,17 +157,38 @@ async function run(): Promise<void> {
       process.once('SIGTERM', stop);
       return;
     }
-    if (!['register-project', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
+    if (!['register-project', 'projects', 'project-update', 'project-archive', 'project-restore-preview', 'project-restore', 'task-create', 'session-associate', 'checkpoint-save', 'checkpoint-update', 'task-load', 'task-briefing', 'executor-configure', 'executor-disable', 'extraction-enqueue', 'extraction-inspect', 'extraction-retry', 'extraction-delete', 'refresh-configure', 'refresh-provider-configure', 'refresh-provider-disable', 'refresh-enqueue', 'refresh-inspect', 'refresh-retry', 'knowledge-inspect', 'knowledge-search', 'knowledge-review'].includes(args.command)) {
       throw new Error(`Unknown command: ${args.command}. Run memories --help for usage.`);
     }
-    const input = args.command === 'executor-disable' ? {} : await readStructuredInput(args.inputFile, stdin);
+    if (stdin.isTTY && (args.inputFile === undefined || args.inputFile === '-') && !['register-project', 'projects', 'executor-disable'].includes(args.command)) {
+      throw new Error(`This command requires JSON input. Use --input FILE or pipe JSON to it; interactive registration is available with memories register-project.`);
+    }
+    if (args.command === 'register-project' && args.inputFile === undefined && stdin.isTTY) {
+      const client = new SharedCoreClient(args.dataDir ?? defaultDataRoot());
+      await client.connect();
+      try {
+        const result = await interactiveRegistration(client);
+        stdout.write(`${JSON.stringify({ ok: true, command: args.command, coreIdentity: client.identity, result }, null, 2)}\n`);
+      } finally { client.close(); }
+      return;
+    }
+    const input = ['executor-disable', 'projects'].includes(args.command) ? {} : await readStructuredInput(args.inputFile, stdin);
+    if (args.command === 'project-archive' && !args.confirm) {
+      if (!stdin.isTTY) throw new Error('Archiving needs explicit confirmation. Use --confirm after reviewing the project ID in the input.');
+      const rl = createInterface({ input: stdin, output: stdout, terminal: true });
+      try {
+        const value = (await rl.question('Archive this project and invalidate its active session associations? [y/N] ')).trim().toLowerCase();
+        if (value !== 'y' && value !== 'yes') { stdout.write('{"ok":true,"command":"project-archive","result":{"cancelled":true}}\n'); return; }
+      } finally { rl.close(); }
+    }
     const client = new SharedCoreClient(args.dataDir ?? defaultDataRoot());
     await client.connect();
     let result: unknown;
     const coreIdentity = client.identity;
+    const coreOperation = args.command === 'projects' ? 'project-list' : args.command;
     try {
       result = await Effect.runPromise(Effect.tryPromise({
-        try: () => client.call(args.command as 'register-project' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', input),
+        try: () => client.call(coreOperation as 'register-project' | 'project-list' | 'project-update' | 'project-archive' | 'project-restore-preview' | 'project-restore' | 'task-create' | 'session-associate' | 'checkpoint-save' | 'checkpoint-update' | 'task-load' | 'task-briefing' | 'executor-configure' | 'executor-disable' | 'extraction-enqueue' | 'extraction-inspect' | 'extraction-retry' | 'extraction-delete' | 'refresh-configure' | 'refresh-provider-configure' | 'refresh-provider-disable' | 'refresh-enqueue' | 'refresh-inspect' | 'refresh-retry' | 'knowledge-inspect' | 'knowledge-search' | 'knowledge-review', args.command === 'projects' ? { offset: 0, limit: 100, archived: args.archived ?? false } : input),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }));
     } finally { client.close(); }

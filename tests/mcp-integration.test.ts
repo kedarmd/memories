@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -29,6 +29,102 @@ test('core identity rejects incompatible IPC protocols and canonical roots', () 
   assert.equal(parseCoreIdentity(identity, '/synthetic/data-root').protocolVersion, 1);
   assert.throws(() => parseCoreIdentity({ ...identity, protocolVersion: 2 }, '/synthetic/data-root'));
   assert.throws(() => parseCoreIdentity(identity, '/synthetic/other-root'));
+});
+
+test('shared core archives project data without deleting history and rejects writes until restore', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'memories-project-archive-'));
+  const client = new SharedCoreClient(root);
+  t.after(async () => { client.close(); await rm(root, { recursive: true, force: true }); });
+  await client.connect();
+  await client.call('register-project', { id: 'project-archive', name: 'Archive fixture' });
+  await client.call('task-create', { projectId: 'project-archive', id: 'archive-task', objective: 'Preserve a saved checkpoint' });
+  await client.call('session-associate', { projectId: 'project-archive', taskId: 'archive-task', sessionId: 'archive-session', sessionAgent: 'codex', workspace: '/synthetic' });
+  await client.call('checkpoint-save', { projectId: 'project-archive', taskId: 'archive-task', dedupeKey: 'archive-checkpoint', summary: 'Keep this history', details: 'The checkpoint remains inspectable while archived.', sessionAgent: 'codex', sessionId: 'archive-session', workspace: '/synthetic', coverage: { status: 'partial', notes: '' }, sources: [] });
+  await client.call('project-archive', { projectId: 'project-archive' });
+  const archivedWrites = [
+    ['task-create', { projectId: 'project-archive' }], ['session-associate', { projectId: 'project-archive' }],
+    ['checkpoint-save', { projectId: 'project-archive' }], ['checkpoint-update', { projectId: 'project-archive' }],
+    ['extraction-enqueue', { projectId: 'project-archive' }], ['extraction-retry', { projectId: 'project-archive' }],
+    ['extraction-delete', { projectId: 'project-archive' }], ['refresh-configure', { projectId: 'project-archive' }],
+    ['refresh-enqueue', { projectId: 'project-archive' }], ['refresh-retry', { projectId: 'project-archive' }],
+    ['refresh-provider-configure', { projectId: 'project-archive' }], ['refresh-provider-disable', { projectId: 'project-archive' }],
+    ['knowledge-review', { projectId: 'project-archive' }], ['browser-review-resolve', { projectId: 'project-archive' }],
+    ['browser-chat', { projectId: 'project-archive', query: 'infer', allowInference: true }],
+    ['project-update', { projectId: 'project-archive', name: 'Blocked rename' }],
+  ] as const;
+  for (const [operation, input] of archivedWrites) await assert.rejects(client.call(operation, input), /archived/, operation);
+  const history = await client.call('task-load', { projectId: 'project-archive', taskId: 'archive-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(history.checkpoints[0]?.summary, 'Keep this history');
+  const archived = await client.call('project-list', { archived: true, offset: 0, limit: 10 }) as { items: Array<{ id: string; archivedAt: string | null }> };
+  assert.equal(archived.items[0]?.id, 'project-archive');
+  assert.ok(archived.items[0]?.archivedAt);
+  await client.call('project-restore', { projectId: 'project-archive' });
+  await client.call('task-create', { projectId: 'project-archive', id: 'restored-task', objective: 'Allowed after restore' });
+});
+
+test('shared core refuses archive and root reassignment while a committed checkpoint response is in flight', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'memories-project-transition-race-'));
+  const marker = join(root, 'delayed-response-started');
+  const previous = {
+    operation: process.env.MEMORIES_TEST_RESPONSE_DELAY_OP,
+    duration: process.env.MEMORIES_TEST_RESPONSE_DELAY_MS,
+    marker: process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE,
+  };
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_OP = 'checkpoint-save';
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_MS = '800';
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE = marker;
+  const client = new SharedCoreClient(root);
+  t.after(async () => {
+    client.close();
+    if (previous.operation === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_OP;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_OP = previous.operation;
+    if (previous.duration === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_MS;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_MS = previous.duration;
+    if (previous.marker === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE = previous.marker;
+    await rm(root, { recursive: true, force: true });
+  });
+  await client.connect();
+  await client.call('register-project', { id: 'transition-project', name: 'Transition fixture' });
+  await client.call('task-create', { projectId: 'transition-project', id: 'transition-task', objective: 'Reject an overlapping archive' });
+  await client.call('session-associate', { projectId: 'transition-project', taskId: 'transition-task', sessionId: 'transition-session', sessionAgent: 'codex', workspace: '/synthetic' });
+
+  const delayedWrite = client.call('checkpoint-save', { projectId: 'transition-project', taskId: 'transition-task', dedupeKey: 'transition-save', summary: 'Committed before response', details: 'Archive must wait until the client receives the durable receipt.', sessionAgent: 'codex', sessionId: 'transition-session', workspace: '/synthetic', coverage: { status: 'partial', notes: '' }, sources: [] });
+  const deadline = Date.now() + 3_000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(10);
+  assert.equal(existsSync(marker), true, 'the core has committed the checkpoint but has not replied to its client');
+  await assert.rejects(client.call('project-archive', { projectId: 'transition-project' }), /requests are still in flight/u);
+  await delayedWrite;
+  await client.call('project-archive', { projectId: 'transition-project' });
+  const history = await client.call('task-load', { projectId: 'transition-project', taskId: 'transition-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(history.checkpoints[0]?.summary, 'Committed before response', 'the write committed before archive and remains inspectable');
+
+  const repository = join(root, 'repository');
+  const linkedWorktree = join(root, 'linked-worktree');
+  await mkdir(repository);
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Memories test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repository });
+  writeFileSync(join(repository, 'README.md'), 'fixture');
+  execFileSync('git', ['add', 'README.md'], { cwd: repository });
+  execFileSync('git', ['commit', '-qm', 'fixture'], { cwd: repository });
+  execFileSync('git', ['branch', '-M', 'main'], { cwd: repository });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linkedWorktree], { cwd: repository });
+  await client.call('register-project', { id: 'root-transition-project', name: 'Root transition fixture', gitRoot: repository });
+  await client.call('task-create', { projectId: 'root-transition-project', id: 'root-transition-task', objective: 'Reject overlapping root reassignment' });
+  await client.call('session-associate', { projectId: 'root-transition-project', taskId: 'root-transition-task', sessionId: 'root-transition-session', sessionAgent: 'codex', workspace: repository });
+  try { unlinkSync(marker); } catch { /* First response marker is not present after fixture setup. */ }
+  const rootWrite = client.call('checkpoint-save', { projectId: 'root-transition-project', taskId: 'root-transition-task', dedupeKey: 'root-transition-save', summary: 'Committed before root change', details: 'Root change must not race this response.', sessionAgent: 'codex', sessionId: 'root-transition-session', workspace: repository, coverage: { status: 'partial', notes: '' }, sources: [] });
+  const rootDeadline = Date.now() + 3_000;
+  while (!existsSync(marker) && Date.now() < rootDeadline) await delay(10);
+  assert.equal(existsSync(marker), true, 'the second checkpoint response is pending');
+  const plan = await client.call('project-update-preview', { projectId: 'root-transition-project', path: linkedWorktree }) as { expectedRevision: string; identity: string | null };
+  const update = { projectId: 'root-transition-project', path: linkedWorktree, expectedRevision: plan.expectedRevision, ...(plan.identity ? { expectedIdentity: plan.identity } : {}) };
+  await assert.rejects(client.call('project-update', update), /requests are still in flight/u);
+  await rootWrite;
+  await client.call('project-update', update);
+  const rootHistory = await client.call('task-load', { projectId: 'root-transition-project', taskId: 'root-transition-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(rootHistory.checkpoints[0]?.summary, 'Committed before root change', 'the checkpoint remains attached after a guarded root change');
 });
 
 test('browser chat binds provider consent to its request and drains the real runner before revocation completes', async (t) => {
