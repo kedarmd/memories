@@ -659,8 +659,15 @@ async function runCore(root: string): Promise<void> {
       }
       const delayKey = process.env.MEMORIES_TEST_RESPONSE_DELAY_KEY;
       const dedupeKey = checkpointWrite && typeof request.input === 'object' && request.input !== null && 'dedupeKey' in request.input ? request.input.dedupeKey : undefined;
-      const responseDelay = delayKey === undefined || dedupeKey === delayKey ? Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0') : 0;
-      if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
+      const delayOperation = process.env.MEMORIES_TEST_RESPONSE_DELAY_OP;
+      const responseDelay = (delayKey === undefined || dedupeKey === delayKey) && (delayOperation === undefined || delayOperation === request.op)
+        ? Number(process.env.MEMORIES_TEST_RESPONSE_DELAY_MS ?? '0') : 0;
+      if (request.op !== 'identity' && Number.isFinite(responseDelay) && responseDelay > 0) {
+        if (process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE) {
+          writeFileSync(process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE, request.op, { mode: 0o600 });
+        }
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(responseDelay, 5_000)));
+      }
       writeLine(socket, { id, ok: true, result }, outboundBySocket, clients);
     } catch (error) {
       const parsed = classify(error);

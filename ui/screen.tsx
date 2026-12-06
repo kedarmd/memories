@@ -377,42 +377,43 @@ export function App() {
   const archiveSelectedProject = async () => {
     if (!project || project.archivedAt || !window.confirm(`Archive “${project.name}”? It will leave the active list. Its tasks, checkpoints, knowledge and settings will be kept. Active session associations will be invalidated; queued or running jobs must finish first.`)) return;
     const selectedId = project.id;
+    const isCurrent = requestGate.current.begin('archive-project');
     setLoading(true); setError('');
     try {
       await apiPost(`/projects/${encodeURIComponent(selectedId)}/archive`, {});
-      if (requestGate.current.projectId !== selectedId) {
+      if (!isCurrent() || requestGate.current.projectId !== selectedId) {
         setProjects((current) => current.filter((item) => item.id !== selectedId));
         return;
       }
       resetProjectScope('');
       setProjects((current) => current.filter((item) => item.id !== selectedId));
       await loadProjects();
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not archive this project.'); }
-    finally { setLoading(false); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not archive this project.'); }
+    finally { if (isCurrent()) setLoading(false); }
   };
 
   const restoreSelectedProject = async () => {
     if (!project?.archivedAt) return;
     const selectedId = project.id;
-    const selectedVersion = selectionVersion.current;
+    const isCurrent = requestGate.current.begin('restore-project');
     setLoading(true); setError('');
     try {
       const preview = await apiPost<{ gitRoot: string | null; identity: string | null; identityStatus: 'not-configured' | 'legacy-unverified' | 'verified' }>(`/projects/${encodeURIComponent(selectedId)}/restore-preview`, {});
-      if (selectedVersion !== selectionVersion.current || requestGate.current.projectId !== selectedId) return;
+      if (!isCurrent() || requestGate.current.projectId !== selectedId) return;
       const identityNote = preview.identityStatus === 'legacy-unverified'
         ? ` The historic Git identity was not recorded. Confirm you recognize the current repository at ${preview.gitRoot}; this only verifies the repository currently at that path.`
         : preview.gitRoot ? ` Verified repository: ${preview.gitRoot}.` : '';
       if (!window.confirm(`Restore “${project.name}” to the active project list?${identityNote}`)) return;
       await apiPost(`/projects/${encodeURIComponent(selectedId)}/restore`, { ...(preview.identity ? { expectedIdentity: preview.identity } : {}) });
-      if (requestGate.current.projectId !== selectedId) {
+      if (!isCurrent() || requestGate.current.projectId !== selectedId) {
         setProjects((current) => current.filter((item) => item.id !== selectedId));
         return;
       }
       resetProjectScope('');
       setProjects((current) => current.filter((item) => item.id !== selectedId));
       setShowArchivedProjects(false);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not restore this project.'); }
-    finally { setLoading(false); }
+    } catch (cause) { if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Could not restore this project.'); }
+    finally { if (isCurrent()) setLoading(false); }
   };
 
   const loadMoreTasks = async () => {

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -60,6 +60,71 @@ test('shared core archives project data without deleting history and rejects wri
   assert.ok(archived.items[0]?.archivedAt);
   await client.call('project-restore', { projectId: 'project-archive' });
   await client.call('task-create', { projectId: 'project-archive', id: 'restored-task', objective: 'Allowed after restore' });
+});
+
+test('shared core refuses archive and root reassignment while a committed checkpoint response is in flight', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'memories-project-transition-race-'));
+  const marker = join(root, 'delayed-response-started');
+  const previous = {
+    operation: process.env.MEMORIES_TEST_RESPONSE_DELAY_OP,
+    duration: process.env.MEMORIES_TEST_RESPONSE_DELAY_MS,
+    marker: process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE,
+  };
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_OP = 'checkpoint-save';
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_MS = '800';
+  process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE = marker;
+  const client = new SharedCoreClient(root);
+  t.after(async () => {
+    client.close();
+    if (previous.operation === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_OP;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_OP = previous.operation;
+    if (previous.duration === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_MS;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_MS = previous.duration;
+    if (previous.marker === undefined) delete process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE;
+    else process.env.MEMORIES_TEST_RESPONSE_DELAY_STARTED_FILE = previous.marker;
+    await rm(root, { recursive: true, force: true });
+  });
+  await client.connect();
+  await client.call('register-project', { id: 'transition-project', name: 'Transition fixture' });
+  await client.call('task-create', { projectId: 'transition-project', id: 'transition-task', objective: 'Reject an overlapping archive' });
+  await client.call('session-associate', { projectId: 'transition-project', taskId: 'transition-task', sessionId: 'transition-session', sessionAgent: 'codex', workspace: '/synthetic' });
+
+  const delayedWrite = client.call('checkpoint-save', { projectId: 'transition-project', taskId: 'transition-task', dedupeKey: 'transition-save', summary: 'Committed before response', details: 'Archive must wait until the client receives the durable receipt.', sessionAgent: 'codex', sessionId: 'transition-session', workspace: '/synthetic', coverage: { status: 'partial', notes: '' }, sources: [] });
+  const deadline = Date.now() + 3_000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(10);
+  assert.equal(existsSync(marker), true, 'the core has committed the checkpoint but has not replied to its client');
+  await assert.rejects(client.call('project-archive', { projectId: 'transition-project' }), /requests are still in flight/u);
+  await delayedWrite;
+  await client.call('project-archive', { projectId: 'transition-project' });
+  const history = await client.call('task-load', { projectId: 'transition-project', taskId: 'transition-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(history.checkpoints[0]?.summary, 'Committed before response', 'the write committed before archive and remains inspectable');
+
+  const repository = join(root, 'repository');
+  const linkedWorktree = join(root, 'linked-worktree');
+  await mkdir(repository);
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Memories test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repository });
+  writeFileSync(join(repository, 'README.md'), 'fixture');
+  execFileSync('git', ['add', 'README.md'], { cwd: repository });
+  execFileSync('git', ['commit', '-qm', 'fixture'], { cwd: repository });
+  execFileSync('git', ['branch', '-M', 'main'], { cwd: repository });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linkedWorktree], { cwd: repository });
+  await client.call('register-project', { id: 'root-transition-project', name: 'Root transition fixture', gitRoot: repository });
+  await client.call('task-create', { projectId: 'root-transition-project', id: 'root-transition-task', objective: 'Reject overlapping root reassignment' });
+  await client.call('session-associate', { projectId: 'root-transition-project', taskId: 'root-transition-task', sessionId: 'root-transition-session', sessionAgent: 'codex', workspace: repository });
+  try { unlinkSync(marker); } catch { /* First response marker is not present after fixture setup. */ }
+  const rootWrite = client.call('checkpoint-save', { projectId: 'root-transition-project', taskId: 'root-transition-task', dedupeKey: 'root-transition-save', summary: 'Committed before root change', details: 'Root change must not race this response.', sessionAgent: 'codex', sessionId: 'root-transition-session', workspace: repository, coverage: { status: 'partial', notes: '' }, sources: [] });
+  const rootDeadline = Date.now() + 3_000;
+  while (!existsSync(marker) && Date.now() < rootDeadline) await delay(10);
+  assert.equal(existsSync(marker), true, 'the second checkpoint response is pending');
+  const plan = await client.call('project-update-preview', { projectId: 'root-transition-project', path: linkedWorktree }) as { expectedRevision: string; identity: string | null };
+  const update = { projectId: 'root-transition-project', path: linkedWorktree, expectedRevision: plan.expectedRevision, ...(plan.identity ? { expectedIdentity: plan.identity } : {}) };
+  await assert.rejects(client.call('project-update', update), /requests are still in flight/u);
+  await rootWrite;
+  await client.call('project-update', update);
+  const rootHistory = await client.call('task-load', { projectId: 'root-transition-project', taskId: 'root-transition-task' }) as { checkpoints: Array<{ summary: string }> };
+  assert.equal(rootHistory.checkpoints[0]?.summary, 'Committed before root change', 'the checkpoint remains attached after a guarded root change');
 });
 
 test('browser chat binds provider consent to its request and drains the real runner before revocation completes', async (t) => {

@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readSync, statSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants, existsSync, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readSync, statSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import Database from 'better-sqlite3';
 import { Effect } from 'effect';
 import { z } from 'zod';
 import { MAX_INPUT_BYTES, readStructuredInput } from './cli-input.ts';
@@ -50,6 +52,84 @@ function draftPath(dataDir: string, session: z.infer<typeof identity>, create: b
   return join(dir, key + '.json');
 }
 
+function readExistingDraft(path: string): Buffer | null {
+  let descriptor: number;
+  try { descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) { if (errorCode(error) === 'ENOENT') return null; throw error; }
+  try {
+    const info = fstatSync(descriptor);
+    if (!info.isFile() || info.size > MAX_INPUT_BYTES || (info.mode & 0o777) !== 0o600 || info.uid !== process.getuid?.()) {
+      throw new Error('Existing capture draft must be a private regular file within the input limit.');
+    }
+    const buffer = Buffer.alloc(info.size);
+    let size = 0;
+    while (size < buffer.length) {
+      const bytes = readSync(descriptor, buffer, size, buffer.length - size, null);
+      if (bytes === 0) break;
+      size += bytes;
+    }
+    return buffer.subarray(0, size);
+  } finally { closeSync(descriptor); }
+}
+
+async function withCaptureStageLock<T>(dataDir: string, action: () => Promise<T>): Promise<T> {
+  const root = ensurePrivateDataRoot(dataDir);
+  const path = join(root, '.memories-capture-stage-lock.sqlite');
+  let descriptor: number;
+  try { descriptor = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW, 0o600); }
+  catch (error) {
+    if (errorCode(error) !== 'EEXIST') throw error;
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  }
+  try {
+    const info = fstatSync(descriptor);
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600 || info.uid !== process.getuid?.()) {
+      throw new Error('Capture stage lock database must be a private regular file owned by the current user.');
+    }
+  } finally { closeSync(descriptor); }
+  const gate = new Database(path);
+  let locked = false;
+  try {
+    gate.pragma('busy_timeout = 0');
+    const deadline = Date.now() + 10_000;
+    while (!locked) {
+      try { gate.exec('BEGIN IMMEDIATE'); locked = true; }
+      catch (error) {
+        if (errorCode(error) !== 'SQLITE_BUSY' && errorCode(error) !== 'SQLITE_LOCKED') throw error;
+        if (Date.now() >= deadline) throw new Error('Another capture stage did not finish in time; retry the capture.');
+        await delay(10);
+      }
+    }
+    return await action();
+  } finally {
+    try { if (locked) gate.exec('ROLLBACK'); }
+    finally { gate.close(); }
+  }
+}
+
+function restoreDraft(path: string, content: Buffer | null): void {
+  if (content === null) { unlinkSync(path); return; }
+  const temporary = path + '.' + randomUUID();
+  const descriptor = openSync(temporary, 'wx', 0o600);
+  try { writeFileSync(descriptor, content); }
+  finally { closeSync(descriptor); }
+  try { renameSync(temporary, path); }
+  finally {
+    try { unlinkSync(temporary); }
+    catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
+  }
+}
+
+async function captureStageTestBarrier(): Promise<void> {
+  const marker = process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER;
+  const release = process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE;
+  if (!process.env.NODE_TEST_CONTEXT || !marker || !release) return;
+  writeFileSync(marker, 'waiting', { mode: 0o600 });
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(release) && Date.now() < deadline) await delay(10);
+  if (!existsSync(release)) throw new Error('Timed out waiting for capture-stage test barrier.');
+}
+
 async function withCore<T>(dataDir: string, action: (client: SharedCoreClient) => Promise<T>): Promise<T> {
   return Effect.runPromise(Effect.tryPromise(async () => {
     const client = new SharedCoreClient(dataDir);
@@ -63,27 +143,43 @@ async function withCore<T>(dataDir: string, action: (client: SharedCoreClient) =
 async function stage(dataDir: string, input: unknown) {
   const draft = stageInput.parse(input);
   const { projectId, taskId, sessionId } = draft;
-  const briefing = briefingSession.parse(await withCore(dataDir,
-    (client) => client.call('task-briefing', { projectId, taskId, sessionId })));
-  const { session } = briefing;
-  if (session.sessionAgent !== draft.sessionAgent || session.workspace !== draft.workspace) {
-    throw new Error('Draft harness and workspace must match the active session association.');
-  }
-  const serialized = JSON.stringify({ ...draft, lifecycleVersion: briefing.lifecycleVersion });
-  if (Buffer.byteLength(serialized) > MAX_INPUT_BYTES) throw new Error('Capture draft exceeds input limit.');
   const target = draftPath(dataDir, draft, true);
-  const temporary = target + '.' + randomUUID();
-  const descriptor = openSync(temporary, 'wx', 0o600);
-  try {
-    try { writeFileSync(descriptor, serialized); }
-    finally { closeSync(descriptor); }
-    renameSync(temporary, target);
-  }
-  finally {
-    try { unlinkSync(temporary); }
-    catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
-  }
-  return { status: 'staged' };
+  return await withCaptureStageLock(dataDir, async () => {
+    const briefing = briefingSession.parse(await withCore(dataDir,
+      (client) => client.call('task-briefing', { projectId, taskId, sessionId })));
+    const { session } = briefing;
+    if (session.sessionAgent !== draft.sessionAgent || session.workspace !== draft.workspace) {
+      throw new Error('Draft harness and workspace must match the active session association.');
+    }
+    const serialized = JSON.stringify({ ...draft, lifecycleVersion: briefing.lifecycleVersion });
+    if (Buffer.byteLength(serialized) > MAX_INPUT_BYTES) throw new Error('Capture draft exceeds input limit.');
+    const previous = readExistingDraft(target);
+    const temporary = target + '.' + randomUUID();
+    const descriptor = openSync(temporary, 'wx', 0o600);
+    try {
+      try { writeFileSync(descriptor, serialized); }
+      finally { closeSync(descriptor); }
+      await captureStageTestBarrier();
+      renameSync(temporary, target);
+      try {
+        const current = briefingSession.parse(await withCore(dataDir,
+          (client) => client.call('task-briefing', { projectId, taskId, sessionId })));
+        if (current.lifecycleVersion !== briefing.lifecycleVersion ||
+            current.session.sessionAgent !== draft.sessionAgent || current.session.workspace !== draft.workspace) {
+          throw new Error('Project lifecycle or session association changed while staging capture. Refresh the task briefing and retry.');
+        }
+      } catch (error) {
+        const written = readExistingDraft(target);
+        if (written?.toString('utf8') === serialized) restoreDraft(target, previous);
+        throw error;
+      }
+    }
+    finally {
+      try { unlinkSync(temporary); }
+      catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
+    }
+    return { status: 'staged' };
+  });
 }
 
 async function deliver(dataDir: string, session: z.infer<typeof identity> & { workspace: string }) {

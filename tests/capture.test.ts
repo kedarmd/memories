@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { runCapture } from '../src/capture.ts';
 import { SharedCoreClient } from '../src/shared-core.ts';
@@ -110,5 +112,108 @@ test('capture drafts from before archive or root lifecycle changes stay stale af
     assert.equal((await client.call('checkpoint-save', { ...legacySave, lifecycleVersion: currentBriefing.lifecycleVersion }) as { summary: string }).summary, 'Late legacy save');
     const packet = await client.call('task-load', { projectId: association.projectId, taskId: association.taskId }) as { checkpoints: unknown[] };
     assert.equal(packet.checkpoints.length, 1);
+  } finally { client.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('capture staging rolls back if archive commits after briefing and before draft write', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-capture-stage-race-'));
+  const marker = join(root, 'stage-ready');
+  const release = join(root, 'stage-release');
+  const previous = {
+    marker: process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER,
+    release: process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE,
+  };
+  process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER = marker;
+  process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE = release;
+  const client = new SharedCoreClient(root);
+  const association = { projectId: 'stage-race-project', taskId: 'stage-race-task', sessionId: 'stage-race-session', sessionAgent: 'codex', workspace: '/workspace' };
+  const baseline = { ...association, approved: true as const, summary: 'Existing approved draft', details: 'Preserve this draft if a later stage becomes stale.', coverage: { status: 'complete' as const, notes: '' }, sources: [] };
+  const draft = { ...baseline, summary: 'Must not stage after archive', details: 'The transition won the race.' };
+  try {
+    await client.connect();
+    await client.call('register-project', { id: association.projectId, name: 'Stage race' });
+    await client.call('task-create', { projectId: association.projectId, id: association.taskId, objective: 'Capture stage race' });
+    await client.call('session-associate', association);
+    delete process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER;
+    delete process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE;
+    await runCapture('stage', root, baseline);
+    process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER = marker;
+    process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE = release;
+    const staging = runCapture('stage', root, draft);
+    const deadline = Date.now() + 3_000;
+    while (!existsSync(marker) && Date.now() < deadline) await delay(10);
+    assert.equal(existsSync(marker), true, 'capture has read the active briefing and paused before writing');
+    const concurrentStage = runCapture('stage', root, { ...draft, summary: 'Concurrent newer stage' });
+    await delay(30);
+    await client.call('project-archive', { projectId: association.projectId });
+    writeFileSync(release, 'continue', { mode: 0o600 });
+    await assert.rejects(staging, /archived|lifecycle|association changed/u);
+    await assert.rejects(concurrentStage, /archived/u);
+    const [draftFile] = readdirSync(join(root, 'capture-drafts')).filter((entry) => entry.endsWith('.json'));
+    assert.ok(draftFile);
+    assert.equal(JSON.parse(readFileSync(join(root, 'capture-drafts', draftFile), 'utf8')).summary, baseline.summary,
+      'a failed stale stage restores the prior approved draft and cannot clobber a concurrent stage');
+  } finally {
+    client.close();
+    if (previous.marker === undefined) delete process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER;
+    else process.env.MEMORIES_TEST_CAPTURE_STAGE_MARKER = previous.marker;
+    if (previous.release === undefined) delete process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE;
+    else process.env.MEMORIES_TEST_CAPTURE_STAGE_RELEASE = previous.release;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('capture drafts and legacy saves from before a root change stay stale after reassociation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-capture-root-change-'));
+  const repository = join(root, 'repository');
+  const linkedWorktree = join(root, 'linked-worktree');
+  mkdirSync(repository);
+  execFileSync('git', ['init', '-q'], { cwd: repository });
+  execFileSync('git', ['config', 'user.name', 'Memories test'], { cwd: repository });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repository });
+  writeFileSync(join(repository, 'README.md'), 'fixture');
+  execFileSync('git', ['add', 'README.md'], { cwd: repository });
+  execFileSync('git', ['commit', '-qm', 'fixture'], { cwd: repository });
+  execFileSync('git', ['branch', '-M', 'main'], { cwd: repository });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linkedWorktree], { cwd: repository });
+  const dataRoot = join(root, 'data');
+  const client = new SharedCoreClient(dataRoot);
+  const association = { projectId: 'root-change-project', taskId: 'root-change-task', sessionId: 'root-change-session', sessionAgent: 'codex', workspace: '/workspace' };
+  const draft = { ...association, approved: true, summary: 'Before root change', details: 'Must not deliver after reassociation.', coverage: { status: 'complete', notes: '' }, sources: [] };
+  const event = { hook_event_name: 'Stop', stop_hook_active: false, session_id: association.sessionId, cwd: association.workspace };
+  try {
+    await client.connect();
+    await client.call('register-project', { id: association.projectId, name: 'Root change fixture', gitRoot: repository });
+    await client.call('task-create', { projectId: association.projectId, id: association.taskId, objective: 'Reject stale capture after root change' });
+    await client.call('session-associate', association);
+    await runCapture('stage', dataRoot, draft);
+
+    const preview = await client.call('project-update-preview', { projectId: association.projectId, path: linkedWorktree }) as { expectedRevision: string; identity: string | null };
+    await client.call('project-update', { projectId: association.projectId, path: linkedWorktree, expectedRevision: preview.expectedRevision, ...(preview.identity ? { expectedIdentity: preview.identity } : {}) });
+    await client.call('session-associate', association);
+    await assert.rejects(runCapture('codex-stop', dataRoot, event), /lifecycle change/u);
+    const legacySave = { ...association, dedupeKey: 'late-root-change-save', summary: 'Late legacy save', details: 'Must include the new lifecycle version.', coverage: { status: 'complete' as const, notes: '' }, sources: [] };
+    await assert.rejects(client.call('checkpoint-save', legacySave), /fresh task briefing/u);
+    const history = await client.call('task-load', { projectId: association.projectId, taskId: association.taskId }) as { checkpoints: unknown[] };
+    assert.equal(history.checkpoints.length, 0, 'stale lifecycle work did not append history');
+  } finally { client.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('capture staging recovers after a process exits with the stage-lock transaction open', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memories-capture-lock-recovery-'));
+  const lockPath = join(root, '.memories-capture-stage-lock.sqlite');
+  const client = new SharedCoreClient(root);
+  const association = { projectId: 'lock-recovery-project', taskId: 'lock-recovery-task', sessionId: 'lock-recovery-session', sessionAgent: 'codex', workspace: '/workspace' };
+  const draft = { ...association, approved: true, summary: 'Recover the stage lock', details: 'SQLite releases abandoned writer locks after process exit.', coverage: { status: 'complete', notes: '' }, sources: [] };
+  try {
+    await client.connect();
+    await client.call('register-project', { id: association.projectId, name: 'Lock recovery' });
+    await client.call('task-create', { projectId: association.projectId, id: association.taskId, objective: 'Recover capture staging after a crash' });
+    await client.call('session-associate', association);
+    const script = `process.umask(0o077); import Database from 'better-sqlite3'; const db = new Database(${JSON.stringify(lockPath)}); db.exec('CREATE TABLE IF NOT EXISTS lock_probe (id INTEGER)'); db.exec('BEGIN IMMEDIATE'); db.prepare('INSERT INTO lock_probe VALUES (1)').run(); process.exit(0);`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5_000 });
+    assert.deepEqual(await runCapture('stage', root, draft), { status: 'staged' });
+    const info = statSync(lockPath);
+    assert.equal(info.mode & 0o777, 0o600, 'the coordination database remains private');
   } finally { client.close(); rmSync(root, { recursive: true, force: true }); }
 });
