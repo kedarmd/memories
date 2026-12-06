@@ -82,6 +82,13 @@ test('legacy path aliases are canonicalized for conflict checks and restore reje
   const nested = join(repository, 'nested');
   mkdirSync(nested, { recursive: true });
   git(repository, 'init', '-q');
+  git(repository, 'config', 'user.name', 'Memories test');
+  git(repository, 'config', 'user.email', 'test@example.invalid');
+  writeFileSync(join(repository, 'README.md'), 'fixture');
+  git(repository, 'add', 'README.md');
+  git(repository, 'commit', '-qm', 'fixture');
+  const linkedWorktree = join(temp, 'legacy-linked-worktree');
+  git(repository, 'worktree', 'add', '-q', '-b', 'legacy-feature', linkedWorktree);
   const otherRepository = join(temp, 'other-repository');
   mkdirSync(otherRepository);
   git(otherRepository, 'init', '-q');
@@ -101,6 +108,10 @@ test('legacy path aliases are canonicalized for conflict checks and restore reje
     const aliasDb = new Database(store.databasePath);
     aliasDb.prepare('INSERT INTO projects(id,name,git_root,created_at) VALUES(?,?,?,?)').run('active-alias', 'Active alias', nested, new Date().toISOString());
     assert.throws(() => store.restoreProject({ projectId: 'legacy-alias', expectedIdentity: verified.identity }), /already used by active project active-alias/);
+    aliasDb.prepare('DELETE FROM projects WHERE id=?').run('active-alias');
+    aliasDb.prepare('INSERT INTO projects(id,name,git_root,created_at) VALUES(?,?,?,?)').run('active-alias', 'Legacy linked worktree', linkedWorktree, new Date().toISOString());
+    assert.throws(() => store.restoreProject({ projectId: 'legacy-alias', expectedIdentity: verified.identity }), /root or Git identity is already used by active project active-alias/,
+      'legacy registrations with distinct linked-worktree roots still conflict by shared Git identity');
     aliasDb.prepare('DELETE FROM projects WHERE id=?').run('active-alias');
     aliasDb.close();
     const moved = join(temp, 'original-moved');

@@ -48,8 +48,11 @@ export function suggestUniqueProjectId(db: Database.Database, path: string): { s
   return { suggestedId: candidate, conflictProjectId: null };
 }
 
-export function findProjectRootConflict(db: Database.Database, projectId: string, proposedRoot: string): string | null {
-  const existing = db.prepare('SELECT id,git_root FROM projects WHERE id<>? AND git_root IS NOT NULL').all(projectId) as Array<{ id: string; git_root: string }>;
+export function findProjectRootConflict(db: Database.Database, projectId: string, proposedRoot: string, activeOnly = false): string | null {
+  const query = activeOnly
+    ? 'SELECT id,git_root FROM projects WHERE id<>? AND archived_at IS NULL AND git_root IS NOT NULL'
+    : 'SELECT id,git_root FROM projects WHERE id<>? AND git_root IS NOT NULL';
+  const existing = db.prepare(query).all(projectId) as Array<{ id: string; git_root: string }>;
   const conflict = existing.find((item) => {
     try {
       const existingRoot = inspectRepositoryPath(item.git_root).gitRoot;

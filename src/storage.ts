@@ -426,11 +426,8 @@ export class MemoriesStore {
         if (expectedIdentity !== undefined && expectedIdentity !== currentIdentity) throw new Error('The repository changed after restore preview. Inspect its current identity and confirm again.');
         if (project.git_identity !== null && currentIdentity !== String(project.git_identity)) throw new Error('The archived repository identity changed. Restore is blocked; verify the original repository and update its identity explicitly.');
         if (project.git_identity === null && expectedIdentity === undefined) throw new Error('This legacy repository identity cannot be verified historically. Review the current repository and explicitly confirm its identity before restoring.');
-        const conflicts = this.#db.prepare('SELECT id,git_root FROM projects WHERE id<>? AND archived_at IS NULL AND git_root IS NOT NULL').all(projectId) as SqlRow[];
-        const conflict = conflicts.find((candidate) => {
-          try { return inspectRepositoryPath(String(candidate.git_root)).gitRoot === actualRoot; } catch { return resolve(String(candidate.git_root)) === actualRoot; }
-        });
-        if (conflict) throw new Error(`Repository root is already used by active project ${String(conflict.id)}; resolve the identity conflict before restoring.`);
+        const conflictProjectId = findProjectRootConflict(this.#db, projectId, actualRoot, true);
+        if (conflictProjectId) throw new Error(`Repository root or Git identity is already used by active project ${conflictProjectId}; resolve the identity conflict before restoring.`);
       }
       this.#db.prepare('UPDATE projects SET archived_at=NULL,lifecycle_version=lifecycle_version+1 WHERE id=? AND archived_at IS NOT NULL').run(projectId);
       return { projectId, archived: false, changed: true };
